@@ -96,12 +96,16 @@ class ImagePainter extends CustomPainter {
     required this.x,
     required this.y,
     required this.scale,
+    this.clip,
   });
 
   ui.Image? image;
   double x;
   double y;
   double scale;
+
+  /// The part of [image] to paint, in pixels of the image; null paints all of it.
+  final Rect? clip;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -122,8 +126,9 @@ class ImagePainter extends CustomPainter {
     if (isWeb) {
       paint.filterQuality = FilterQuality.high;
     }
-    canvas.drawImage(
-        image!, Offset(x.toInt().toDouble(), y.toInt().toDouble()), paint);
+    final offset = Offset(x.toInt().toDouble(), y.toInt().toDouble());
+    if (clip != null) canvas.clipRect(clip!.shift(offset));
+    canvas.drawImage(image!, offset, paint);
   }
 
   @override

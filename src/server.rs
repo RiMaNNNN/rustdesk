@@ -1,11 +1,12 @@
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
 };
 
 use bytes::Bytes;
+use cidr_utils::cidr::IpCidr;
 
 pub use connection::*;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -30,7 +31,10 @@ use service::ServiceTmpl;
 use service::{EmptyExtraFieldService, GenericService, Service, Subscriber};
 use video_service::VideoSource;
 
-use crate::ipc::Data;
+use crate::{
+    client::{LOGIN_MSG_IP_BLOCKED, OPTION_ALLOW_UNENCRYPTED_SESSIONS},
+    ipc::Data,
+};
 
 pub mod audio_service;
 #[cfg(target_os = "windows")]
@@ -77,6 +81,8 @@ pub mod portable_service;
 mod service;
 mod video_qos;
 pub mod video_service;
+#[cfg(windows)]
+mod window_service;
 
 #[cfg(all(target_os = "windows", feature = "flutter"))]
 pub mod printer_service;
@@ -159,6 +165,8 @@ pub fn new() -> ServerPtr {
             server.add_service(Box::new(input_service::new_window_focus()));
         }
     }
+    #[cfg(windows)]
+    server.add_service(Box::new(window_service::new()));
     #[cfg(all(target_os = "windows", feature = "flutter"))]
     {
         match printer_service::init(&crate::get_app_name()) {
@@ -201,7 +209,6 @@ async fn accept_connection_(
             Stream::from(stream, stream_addr),
             addr,
             secure,
-            ConnectionOrigin::Rendezvous,
             meta,
         )
         .await?;
@@ -209,121 +216,164 @@ async fn accept_connection_(
     Ok(())
 }
 
-/// Option that lets this device accept sessions whose transport carries no RustDesk-level
-/// encryption. Absent or anything but "Y" (the default) refuses them.
-pub const OPTION_ALLOW_UNENCRYPTED_SESSIONS: &str = "allow-unencrypted-sessions";
-
 /// Login error sent to a controller whose session the encrypted-only rule refused.
-pub const UNENCRYPTED_SESSION_REFUSED: &str = "This device accepts encrypted sessions only: connect through the ID server, or from a whitelisted address with direct IP access.";
+pub const UNENCRYPTED_SESSION_REFUSED: &str = "This device accepts encrypted sessions only: connect through the ID server, or by IP address from a device with the patched build.";
 
-/// Where an incoming connection came from, decided by the code path that accepted it and never
-/// by anything the peer or the rendezvous server sent.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ConnectionOrigin {
-    /// Introduced by the ID server: relay, hole punch, KCP or WebRTC.
-    Rendezvous,
-    /// Accepted on this device's own direct IP access listener; the peer address is the one the
-    /// socket accepted.
-    DirectListener,
-}
-
-/// Whether a session may go on when its transport carries no RustDesk-level encryption.
+/// Whether a session may go on, whichever way the controller reached this device.
 ///
 /// `transport_secured`: the stream has a negotiated key, or is a DTLS-encrypted WebRTC stream.
-/// `origin`: which listener accepted the connection.
-/// `addr_whitelisted`: the peer address matches an entry of the IP whitelist.
-/// `allow_unencrypted`: the `allow-unencrypted-sessions` option.
+/// `allow_unencrypted`: the `allow-unencrypted-sessions` option, which passes every session.
 ///
-/// An encrypted transport always passes. Otherwise the option passes everything (stock
-/// behaviour); a direct IP access connection passes only from a whitelisted address, since a
-/// private tunnel such as a Meshnet link already encrypts it end to end; and an ID-server session
-/// that ended up unencrypted is a downgrade and is refused.
-pub fn unencrypted_session_allowed(
-    transport_secured: bool,
-    origin: ConnectionOrigin,
-    addr_whitelisted: bool,
-    allow_unencrypted: bool,
-) -> bool {
-    transport_secured
-        || allow_unencrypted
-        || (origin == ConnectionOrigin::DirectListener && addr_whitelisted)
+/// Returns `false` for a session that would run unencrypted without that option.
+pub fn unencrypted_session_allowed(transport_secured: bool, allow_unencrypted: bool) -> bool {
+    transport_secured || allow_unencrypted
 }
 
-/// Whether `addr` matches an entry of the IP whitelist option: the same CIDR match the
-/// connection applies at login, except that the `0.0.0.0` wildcard counts as no match here.
-pub fn whitelist_allows(addr: &SocketAddr) -> bool {
-    whitelist_contains(&Config::get_option("whitelist"), addr)
-}
-
-/// `whitelist_allows` on an explicit comma-separated `whitelist` value.
-pub fn whitelist_contains(whitelist: &str, addr: &SocketAddr) -> bool {
-    use std::str::FromStr;
+/// Whether the IP whitelist turns an address away.
+///
+/// `whitelist`: the option `whitelist`, addresses and CIDR ranges separated by commas. The entry
+/// `0.0.0.0` covers every address, and an entry that is no address covers none.
+/// `ip`: the controller's address, an IPv4 address in its IPv4 form.
+///
+/// Returns `false` for every address when the list has no entry.
+fn whitelist_blocks(whitelist: &str, ip: IpAddr) -> bool {
     let entries: Vec<&str> = whitelist.split(',').filter(|x| !x.is_empty()).collect();
-    !entries.is_empty()
-        && !entries.iter().any(|x| *x == "0.0.0.0")
-        && entries.iter().any(|x| {
-            cidr_utils::cidr::IpCidr::from_str(x).map_or(false, |c| c.contains(addr.ip()))
-        })
+    let covers = |x: &&str| {
+        *x == "0.0.0.0" || IpCidr::from_str(x).map_or(false, |range| range.contains(ip))
+    };
+    !entries.is_empty() && !entries.iter().any(covers)
+}
+
+/// Tell a controller why this device turns it away: the last message before the caller ends the
+/// connection.
+///
+/// `stream`: the connection, which has no negotiated key.
+/// `reason`: the login error that the controller gets.
+async fn send_refusal(stream: &mut Stream, reason: &str) {
+    let mut msg_out = Message::new();
+    let mut res = LoginResponse::new();
+    res.set_error(reason.to_owned());
+    msg_out.set_login_response(res);
+    let _ = timeout(CONNECT_TIMEOUT, stream.send(&msg_out)).await;
+}
+
+/// Serve a connection that the listener for direct IP access accepted. The IP whitelist comes
+/// before the handshake, which sends this device's ID and long-term key: an address outside the
+/// list gets the refusal and learns neither.
+///
+/// `server`: the services of this device.
+/// `stream`: the connection, with no message sent or read yet.
+/// `addr`: the address it came from.
+/// `whitelist`: the option `whitelist`, see `whitelist_blocks`.
+/// `secure`: whether to offer encryption, see `identity_handshake`.
+///
+/// Returns when the connection has ended, with an error when it did not become a session.
+pub async fn create_direct_connection(
+    server: ServerPtr,
+    mut stream: Stream,
+    addr: SocketAddr,
+    whitelist: &str,
+    secure: bool,
+) -> ResultType<()> {
+    // The listener takes IPv4 and IPv6 on one socket and reports an IPv4 address in its IPv6
+    // form, which no IPv4 entry of the list covers.
+    let addr = hbb_common::try_into_v4(addr);
+    if whitelist_blocks(whitelist, addr.ip()) {
+        log::warn!("Direct connection from {} refused by the IP whitelist", addr);
+        send_refusal(&mut stream, LOGIN_MSG_IP_BLOCKED).await;
+        bail!("direct connection from {} refused by the IP whitelist", addr);
+    }
+    // Direct connections don't have server-side user context.
+    create_tcp_connection(server, stream, addr, secure, ConnectionMeta::default()).await
 }
 
 #[cfg(test)]
 mod encrypted_only_tests {
     use super::*;
+    use crate::client::Client;
 
-    fn addr(s: &str) -> SocketAddr {
-        s.parse().unwrap()
+    const DEVICE_ID: &str = "123456789";
+
+    /// (this device's end, the controller's end) of one loopback connection.
+    async fn loopback() -> (Stream, Stream) {
+        let listener = new_listener("127.0.0.1:0", false).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (controller, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let (accepted, controller_addr) = accepted.unwrap();
+        (
+            Stream::from(accepted, controller_addr),
+            Stream::from(controller.unwrap(), addr),
+        )
     }
 
-    use ConnectionOrigin::{DirectListener, Rendezvous};
+    /// `text` as a message of either side.
+    fn chat(text: &str) -> Message {
+        let mut misc = Misc::new();
+        misc.set_chat_message(ChatMessage {
+            text: text.to_owned(),
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        msg
+    }
 
-    #[test]
-    fn encrypted_transport_always_passes() {
-        for origin in [Rendezvous, DirectListener] {
-            for whitelisted in [true, false] {
-                assert!(unencrypted_session_allowed(true, origin, whitelisted, false));
-            }
-        }
+    async fn chat_from(stream: &mut Stream) -> String {
+        let bytes = stream.next().await.unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        msg.misc().chat_message().text.clone()
     }
 
     #[test]
-    fn rendezvous_session_without_encryption_is_refused_whatever_the_address() {
-        assert!(!unencrypted_session_allowed(false, Rendezvous, true, false));
-        assert!(!unencrypted_session_allowed(false, Rendezvous, false, false));
+    fn a_session_needs_encryption_or_the_option() {
+        assert!(unencrypted_session_allowed(true, false));
+        assert!(unencrypted_session_allowed(true, true));
+        assert!(unencrypted_session_allowed(false, true));
+        assert!(!unencrypted_session_allowed(false, false));
     }
 
-    #[test]
-    fn direct_ip_session_needs_a_whitelisted_address() {
-        assert!(unencrypted_session_allowed(false, DirectListener, true, false));
-        assert!(!unencrypted_session_allowed(false, DirectListener, false, false));
+    #[tokio::test]
+    async fn direct_controller_and_device_key_the_connection() {
+        let (pk, sk) = sign::gen_keypair();
+        let (mut device, mut controller) = loopback().await;
+        let key_pair = (sk.0.to_vec(), pk.0.to_vec());
+        let (handshake, offered) = tokio::join!(
+            identity_handshake(&mut device, true, DEVICE_ID.to_owned(), key_pair),
+            Client::secure_direct_connection(&mut controller, false),
+        );
+        handshake.unwrap();
+        assert!(offered.unwrap().as_deref() == Some(&pk.0[..]));
+        assert!(device.is_secured() && controller.is_secured());
+        device.send(&chat("from the device")).await.unwrap();
+        controller.send(&chat("from the controller")).await.unwrap();
+        assert_eq!(chat_from(&mut controller).await, "from the device");
+        assert_eq!(chat_from(&mut device).await, "from the controller");
     }
 
-    #[test]
-    fn option_restores_stock_behaviour() {
-        assert!(unencrypted_session_allowed(false, Rendezvous, false, true));
-        assert!(unencrypted_session_allowed(false, DirectListener, false, true));
-    }
-
-    #[test]
-    fn whitelist_matches_hosts_and_ranges_only() {
-        let peer = addr("100.64.5.6:21118");
-        assert!(whitelist_contains("100.64.5.6", &peer));
-        assert!(whitelist_contains("100.64.0.0/10", &peer));
-        assert!(whitelist_contains("10.0.0.0/8,100.64.5.6", &peer));
-        assert!(!whitelist_contains("", &peer));
-        assert!(!whitelist_contains(",", &peer));
-        assert!(!whitelist_contains("10.0.0.0/8", &peer));
-        assert!(!whitelist_contains("0.0.0.0", &peer));
-        assert!(!whitelist_contains("0.0.0.0,100.64.5.6", &peer));
-        assert!(!whitelist_contains("not an address", &peer));
+    // A stock controller does not answer on direct IP access: the handshake ends without a key,
+    // so the rule refuses the session and tells the controller why.
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_that_never_answers_leaves_the_connection_unencrypted() {
+        let (pk, sk) = sign::gen_keypair();
+        let (mut device, _controller) = loopback().await;
+        let key_pair = (sk.0.to_vec(), pk.0.to_vec());
+        identity_handshake(&mut device, true, DEVICE_ID.to_owned(), key_pair)
+            .await
+            .unwrap();
+        assert!(!device.is_secured());
     }
 }
 
+/// Serve a connection until it ends. First `identity_handshake` keys the stream, then a stream that
+/// is still unencrypted is refused, then `Connection::start` runs the session. No IP whitelist is
+/// checked before our identity goes out: `create_direct_connection` does that for the direct
+/// listener, and callers through the ID server rely on the check at the start of the connection.
 pub async fn create_tcp_connection(
     server: ServerPtr,
     stream: Stream,
     addr: SocketAddr,
     secure: bool,
-    origin: ConnectionOrigin,
     meta: ConnectionMeta,
 ) -> ResultType<()> {
     let mut stream = stream;
@@ -338,23 +388,22 @@ pub async fn create_tcp_connection(
     // Before the handshake, so its read is bounded too; lifted again at authorization.
     stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
     tokio::select! {
-        handshake = identity_handshake(&mut stream, secure) => handshake?,
+        handshake = identity_handshake(
+            &mut stream,
+            secure,
+            Config::get_id(),
+            Config::get_key_pair(),
+        ) => handshake?,
         _ = unauthorized.evicted() => {
             bail!("evicted to make room for a newer unauthenticated connection");
         }
     }
     if !unencrypted_session_allowed(
         stream.is_secured() || stream.is_webrtc(),
-        origin,
-        whitelist_allows(&addr),
         Config::get_bool_option(OPTION_ALLOW_UNENCRYPTED_SESSIONS),
     ) {
         log::warn!("Unencrypted session from {} refused", addr);
-        let mut msg_out = Message::new();
-        let mut res = LoginResponse::new();
-        res.set_error(UNENCRYPTED_SESSION_REFUSED.to_owned());
-        msg_out.set_login_response(res);
-        let _ = timeout(CONNECT_TIMEOUT, stream.send(&msg_out)).await;
+        send_refusal(&mut stream, UNENCRYPTED_SESSION_REFUSED).await;
         bail!("unencrypted session from {} refused", addr);
     }
 
@@ -382,10 +431,21 @@ pub async fn create_tcp_connection(
     Ok(())
 }
 
-/// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
-/// Separate so it can be raced against the connection's eviction.
-async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()> {
-    let (sk, pk) = Config::get_key_pair();
+/// When `secure`, our signed identity goes out and the controller's reply keys `stream`. Otherwise
+/// nothing goes out and nothing is read. Separate so it can be raced against the connection's
+/// eviction.
+///
+/// `id` and the signing key pair, secret key first, are this device's identity.
+///
+/// The reply has `CONNECT_TIMEOUT` (18 s) to arrive. A controller that stays silent is no error:
+/// the result is `Ok` and `stream` has no key, so that the rule of encrypted sessions refuses the
+/// session with its reason. Only a WebRTC stream, which DTLS encrypts, gives an error then.
+async fn identity_handshake(
+    stream: &mut Stream,
+    secure: bool,
+    id: String,
+    (sk, pk): (Vec<u8>, Vec<u8>),
+) -> ResultType<()> {
     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
         sk_[..].copy_from_slice(&sk);
@@ -412,7 +472,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
         msg_out.set_signed_id(SignedId {
             id: sign::sign(
                 &IdPk {
-                    id: Config::get_id(),
+                    id,
                     pk: Bytes::from(our_pk_b.0.to_vec()),
                     dtls_fingerprint,
                     kx_version: advertised,
@@ -423,10 +483,21 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                 &sk,
             )
             .into(),
+            pk: pk.into(),
             ..Default::default()
         });
         timeout(CONNECT_TIMEOUT, stream.send(&msg_out)).await??;
-        match timeout(CONNECT_TIMEOUT, stream.next()).await? {
+        let reply = match timeout(CONNECT_TIMEOUT, stream.next()).await {
+            Ok(reply) => reply,
+            // A stock controller sends nothing on direct IP access. Without an error here, the
+            // rule for unencrypted sessions gets to refuse it with the reason.
+            Err(_) if !stream.is_webrtc() => {
+                log::error!("Handshake failed: no reply from the controller");
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        match reply {
             Some(res) => {
                 let bytes = res?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
@@ -540,15 +611,7 @@ async fn create_relay_connection_(
         ..Default::default()
     });
     stream.send(&msg_out).await?;
-    create_tcp_connection(
-        server,
-        stream,
-        peer_addr,
-        secure,
-        ConnectionOrigin::Rendezvous,
-        meta,
-    )
-    .await?;
+    create_tcp_connection(server, stream, peer_addr, secure, meta).await?;
     Ok(())
 }
 

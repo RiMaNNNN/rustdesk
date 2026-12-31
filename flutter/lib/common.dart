@@ -9,6 +9,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
+import 'package:flutter_hbb/common/patched_build.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/main.dart';
@@ -1183,11 +1184,12 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     VoidCallback? onSubmit,
     int? submitTimeout}) {
   dialogManager.dismissAll();
-  if (type.contains('insecure-connection')) {
+  final question = sessionQuestion(type);
+  if (question != null) {
     Future<void> closeSession() async {
       await bind.sessionSetCommon(
         sessionId: sessionId,
-        key: 'continue-insecure-connection',
+        key: question.answerKey,
         value: 'N',
       );
       dialogManager.dismissAll();
@@ -1198,7 +1200,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
       unawaited(
         bind.sessionSetCommon(
           sessionId: sessionId,
-          key: 'continue-insecure-connection',
+          key: question.answerKey,
           value: 'Y',
         ),
       );
@@ -1211,7 +1213,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
         content: SelectionArea(child: msgboxContent(type, title, text)),
         actions: [
           dialogButton(
-            'Continue',
+            question.goOnLabel,
             onPressed: continueSession,
             isOutline: true,
           ),

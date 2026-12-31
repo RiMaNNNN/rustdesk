@@ -11,6 +11,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
+import 'package:flutter_hbb/common/window_view.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -469,10 +470,51 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'exit_relative_mouse_mode') {
         // Handle exit shortcut from rdev grab loop (Ctrl+Alt on Win/Linux, Cmd+G on macOS)
         parent.target?.inputModel.exitRelativeMouseModeWithKeyRelease();
+      } else if (name == 'window_list') {
+        parent.target?.windowView.onList(evt);
+      } else if (name == 'window_rect') {
+        _handleWindowRect(evt);
       } else {
         debugPrint('Event is not handled in the fixed branch: $name');
       }
     };
+  }
+
+  void _handleWindowRect(Map<String, dynamic> evt) {
+    final ffi = parent.target;
+    if (ffi == null || !ffi.windowView.onRect(evt)) return;
+    if (ffi.windowView.window == null) {
+      showToast(translate('The window view has ended'));
+      return;
+    }
+    final display = ffi.windowView.display;
+    if (display != _pi.currentDisplay && _pi.getDisplayRect(display) != null) {
+      openMonitorInTheSameTab(display, ffi, _pi,
+          updateCursorPos: false, recordSelection: false);
+    }
+    ffi.canvasModel.showWindow();
+    // The window may be on a display that is not known here, and the pointer of a session
+    // that only watches is not its own.
+    if (windowRect != null && keyboard && !viewOnly) {
+      ffi.cursorModel.moveIntoBounds();
+    }
+  }
+
+  /// Whether the session offers the view of one window. The PC has to support it, and
+  /// it answers only a session that may use its mouse and keyboard. While a window is
+  /// shown, the way back to the whole screen stays.
+  bool get offersWindows =>
+      _pi.platformAdditions[kPlatformAdditionsSupportsWindowView] == true &&
+      (keyboard && !viewOnly || parent.target?.windowView.window != null);
+
+  /// The part of the followed window that lies on the shown display, counted from
+  /// the corner of the display. It is null while the whole screen is shown, and also
+  /// while a window is followed and the shown display holds no part of it.
+  Rect? get windowRect {
+    final display = _pi.getDisplayRect(_pi.currentDisplay);
+    if (display == null) return null;
+    final window = parent.target?.windowView.rect;
+    return window == null ? null : windowOnDisplay(window, display);
   }
 
   _handleScreenshot(
@@ -1347,6 +1389,10 @@ class FfiModel with ChangeNotifier {
     bind.mainLoadRecentPeers();
 
     parent.target?.dialogManager.dismissAll();
+    // The PC lets go of the window when a connection is lost.
+    if (parent.target?.windowView.end() == true) {
+      showToast(translate('The window view has ended'));
+    }
     _pi.version = evt['version'];
     // Note: Relative mouse mode is NOT auto-enabled on connect.
     // Users must manually enable it via toolbar or keyboard shortcut (Ctrl+Alt+Shift+M).
@@ -2329,7 +2375,7 @@ class CanvasModel with ChangeNotifier {
   static double get bottomToEdge =>
       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
 
-  Size getSize() {
+  Size getSize({bool withKeyboard = true}) {
     final mediaData = MediaQueryData.fromView(ui.window);
     final size = mediaData.size;
     // If minimized, w or h may be negative here.
@@ -2340,10 +2386,13 @@ class CanvasModel with ChangeNotifier {
       w = w - mediaData.padding.left - mediaData.padding.right;
       // Vertically, subtract the bottom keyboard inset (viewInsets.bottom) and any
       // bottom overlay (e.g. key-help tools) so the canvas is not covered.
-      h = h -
-          mediaData.viewInsets.bottom -
-          (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ??
-              0);
+      if (withKeyboard) {
+        h = h -
+            mediaData.viewInsets.bottom -
+            (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas
+                    ?.bottom ??
+                0);
+      }
       // Orientation-specific handling:
       //  - Portrait: additionally subtract top padding (e.g. status bar / notch)
       //  - Landscape: does not subtract mediaData.padding.top/bottom (home indicator auto-hides)
@@ -2446,7 +2495,32 @@ class CanvasModel with ChangeNotifier {
     _y = (size.height - displayHeight * _scale) / 2;
     if (isMobile) {
       _moveToCenterCursor();
+      showWindow();
     }
+  }
+
+  /// Zooms the canvas onto the followed window, if there is one, and asks for that
+  /// window again when the view has got another shape.
+  void showWindow() {
+    final window = parent.target?.ffiModel.windowRect;
+    if (window == null) return;
+    updateSize();
+    // The soft keyboard and its key tools may leave nothing of a low view.
+    if (!size.isEmpty) {
+      final canvas = canvasForWindow(window, size);
+      update(canvas.x, canvas.y, canvas.scale);
+    }
+    parent.target?.windowView.onViewResized();
+  }
+
+  /// Shows the whole screen in its view style again after the view of a window.
+  void showWholeScreen() {
+    // Else a style that is the last one is taken as applied.
+    _lastViewStyle = ViewStyle.defaultViewStyle();
+    // The soft keyboard would bring the zoom onto the window back.
+    _offsetBeforeMobileSoftKeyboard = null;
+    _scaleBeforeMobileSoftKeyboard = null;
+    updateViewStyle();
   }
 
   tryUpdateScrollStyle(Duration duration, String? style) async {
@@ -2810,6 +2884,9 @@ class CanvasModel with ChangeNotifier {
     final targetOffset = _offsetBeforeMobileSoftKeyboard;
     final targetScale = _scaleBeforeMobileSoftKeyboard;
     if (targetOffset == null || targetScale == null) {
+      // The view of a window has ended while the keyboard was shown.
+      _timerMobileRestoreCanvasOffset =
+          Timer(Duration(milliseconds: 100), () => updateViewStyle());
       return;
     }
     _timerMobileRestoreCanvasOffset = Timer(Duration(milliseconds: 100), () {
@@ -2819,6 +2896,7 @@ class CanvasModel with ChangeNotifier {
       _scale = targetScale;
       _offsetBeforeMobileSoftKeyboard = null;
       _scaleBeforeMobileSoftKeyboard = null;
+      showWindow();
       notifyListeners();
     });
   }
@@ -3302,6 +3380,26 @@ class CursorModel with ChangeNotifier {
     return getRemotePosInRect(offset) != null;
   }
 
+  // Where a touch may take the pointer: the followed window, else the display.
+  Rect? get _pointerBounds =>
+      parent.target?.ffiModel.windowRect
+          ?.translate(_displayOriginX, _displayOriginY) ??
+      parent.target?.ffiModel.rect;
+
+  /// Puts a pointer that lies outside its bounds at the nearest point inside them, here
+  /// and on the PC: in the mouse mode a tap clicks where the pointer is.
+  ///
+  /// The edges count as inside, as they do for a drag. Else a window that is sized by
+  /// its right or bottom edge would pull the pointer back, and shrink by itself.
+  void moveIntoBounds() {
+    final bounds = _pointerBounds;
+    if (bounds == null || isPointInRect(offset, bounds)) return;
+    _x = _x.clamp(bounds.left, bounds.right);
+    _y = _y.clamp(bounds.top, bounds.bottom);
+    parent.target?.inputModel.moveMouse(_x, _y);
+    notifyListeners();
+  }
+
   Offset? getRemotePosInRect(Offset offset) {
     final adjust = parent.target?.canvasModel.getAdjustY() ?? 0;
     final newPos = _getNewPos(offset.dx, offset.dy, adjust);
@@ -3309,7 +3407,7 @@ class CursorModel with ChangeNotifier {
     if (!isPointInRect(newPos, visibleRect)) {
       return null;
     }
-    final rect = parent.target?.ffiModel.rect;
+    final rect = _pointerBounds;
     if (rect != null) {
       if (!isPointInRect(newPos, rect)) {
         return null;
@@ -3367,9 +3465,16 @@ class CursorModel with ChangeNotifier {
     var cx = r.center.dx;
     var cy = r.center.dy;
     var tryMoveCanvasX = false;
-    final displayRect = parent.target?.ffiModel.rect;
+    final displayRect = _pointerBounds;
+    final originX = displayRect?.left ?? _displayOriginX;
+    final originY = displayRect?.top ?? _displayOriginY;
+    if (displayRect != null) {
+      // A pointer beside the followed window comes in at the nearest edge.
+      _x = _x.clamp(displayRect.left, displayRect.right);
+      _y = _y.clamp(displayRect.top, displayRect.bottom);
+    }
     if (dx > 0) {
-      final maxCanvasCanMove = _displayOriginX +
+      final maxCanvasCanMove = originX +
           (displayRect?.width ?? 1280) -
           r.right.roundToDouble();
       tryMoveCanvasX = _x + dx > cx && maxCanvasCanMove > 0;
@@ -3380,7 +3485,7 @@ class CursorModel with ChangeNotifier {
         dx = min(dx, maxCursorCanMove);
       }
     } else if (dx < 0) {
-      final maxCanvasCanMove = _displayOriginX - r.left.roundToDouble();
+      final maxCanvasCanMove = originX - r.left.roundToDouble();
       tryMoveCanvasX = _x + dx < cx && maxCanvasCanMove < 0;
       if (tryMoveCanvasX) {
         dx = max(dx, maxCanvasCanMove);
@@ -3391,7 +3496,7 @@ class CursorModel with ChangeNotifier {
     }
     var tryMoveCanvasY = false;
     if (dy > 0) {
-      final mayCanvasCanMove = _displayOriginY +
+      final mayCanvasCanMove = originY +
           (displayRect?.height ?? 720) -
           r.bottom.roundToDouble();
       tryMoveCanvasY = _y + dy > cy && mayCanvasCanMove > 0;
@@ -3402,7 +3507,7 @@ class CursorModel with ChangeNotifier {
         dy = min(dy, mayCursorCanMove);
       }
     } else if (dy < 0) {
-      final mayCanvasCanMove = _displayOriginY - r.top.roundToDouble();
+      final mayCanvasCanMove = originY - r.top.roundToDouble();
       tryMoveCanvasY = _y + dy < cy && mayCanvasCanMove < 0;
       if (tryMoveCanvasY) {
         dy = max(dy, mayCanvasCanMove);
@@ -3415,7 +3520,7 @@ class CursorModel with ChangeNotifier {
     if (dx == 0 && dy == 0) return;
 
     Point<double>? newPos;
-    final rect = parent.target?.ffiModel.rect;
+    final rect = displayRect;
     if (rect == null) {
       // unreachable
       return;
@@ -3474,7 +3579,7 @@ class CursorModel with ChangeNotifier {
       }
     }
     if (!isMoved) {
-      final rect = parent.target?.ffiModel.rect;
+      final rect = _pointerBounds;
       if (rect == null) {
         // unreachable
         return;
@@ -4048,6 +4153,7 @@ class FFI {
   late final ElevationModel elevationModel; // session
   late final CmFileModel cmFileModel; // cm
   late final TextureModel textureModel; //session
+  late final WindowView windowView; // session
   late final Peers recentPeersModel; // global
   late final Peers favoritePeersModel; // global
   late final Peers lanPeersModel; // global
@@ -4077,6 +4183,14 @@ class FFI {
     elevationModel = ElevationModel(WeakReference(this));
     cmFileModel = CmFileModel(WeakReference(this));
     textureModel = TextureModel(WeakReference(this));
+    windowView = WindowView(
+        send: (key, value) =>
+            bind.sessionSetCommon(sessionId: sessionId, key: key, value: value),
+        getOption: (key) => bind.mainGetLocalOption(key: key),
+        setOption: (key, value) =>
+            bind.mainSetLocalOption(key: key, value: value),
+        viewSize: () => canvasModel.getSize(withKeyboard: false),
+        onEnded: canvasModel.showWholeScreen);
     recentPeersModel = Peers(
         name: PeersModelName.recent,
         loadEvent: LoadEvent.recent,
@@ -4390,6 +4504,7 @@ class FFI {
     cursorModel.clear();
     ffiModel.clear();
     canvasModel.clear();
+    windowView.clear();
     inputModel.resetModifiers();
     // Dispose relative mouse mode resources to ensure cursor is restored
     inputModel.disposeRelativeMouseMode();

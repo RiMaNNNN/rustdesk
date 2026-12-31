@@ -24,7 +24,6 @@ use crate::{
 };
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::{common::DEVICE_NAME, flutter::connection_manager::start_channel};
-use cidr_utils::cidr::IpCidr;
 #[cfg(target_os = "android")]
 use hbb_common::protobuf::EnumOrUnknown;
 use hbb_common::{
@@ -1408,24 +1407,8 @@ impl Connection {
     }
 
     async fn check_whitelist(&mut self, addr: &SocketAddr) -> bool {
-        let whitelist: Vec<String> = Config::get_option("whitelist")
-            .split(",")
-            .filter(|x| !x.is_empty())
-            .map(|x| x.to_owned())
-            .collect();
-        if !whitelist.is_empty()
-            && whitelist
-                .iter()
-                .filter(|x| x == &"0.0.0.0")
-                .next()
-                .is_none()
-            && whitelist
-                .iter()
-                .filter(|x| IpCidr::from_str(x).map_or(false, |y| y.contains(addr.ip())))
-                .next()
-                .is_none()
-        {
-            self.send_login_error("Your ip is blocked by the peer")
+        if whitelist_blocks(&Config::get_option(keys::OPTION_WHITELIST), addr.ip()) {
+            self.send_login_error(crate::client::LOGIN_MSG_IP_BLOCKED)
                 .await;
             self.post_alarm_audit(
                 AlarmAuditType::IpWhitelist, //"ip whitelist",
@@ -1975,6 +1958,7 @@ impl Connection {
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
             );
+            platform_additions.insert("supports_window_view".into(), json!(true));
         }
         #[cfg(target_os = "macos")]
         {
@@ -4012,6 +3996,12 @@ impl Connection {
                             }
                         }
                     }
+                    #[cfg(windows)]
+                    Some(misc::Union::WindowRequest(request)) => window_service::request(
+                        self.inner.id(),
+                        request,
+                        self.peer_keyboard_enabled(),
+                    ),
                     _ => {}
                 },
                 Some(message::Union::AudioFrame(frame)) => {
@@ -6123,6 +6113,9 @@ impl Connection {
             Some(misc::Union::MessageQuery(_)) => "misc.message_query",
             Some(misc::Union::FollowCurrentDisplay(_)) => "misc.follow_current_display",
             Some(misc::Union::SwitchSidesRequest(_)) => "misc.switch_sides_request",
+            Some(misc::Union::WindowRequest(_)) => "misc.window_request",
+            Some(misc::Union::WindowList(_)) => "misc.window_list",
+            Some(misc::Union::WindowRect(_)) => "misc.window_rect",
             Some(_) => "misc.other",
             None => "misc.empty",
         }
@@ -7233,15 +7226,8 @@ mod test {
             let addr: SocketAddr = format!("192.0.2.{}:1", i + 1).parse().unwrap();
             let server = server.clone();
             handshakes.push(tokio::spawn(async move {
-                crate::server::create_tcp_connection(
-                    server,
-                    served,
-                    addr,
-                    true,
-                    crate::server::ConnectionOrigin::Rendezvous,
-                    Default::default(),
-                )
-                .await
+                crate::server::create_tcp_connection(server, served, addr, true, Default::default())
+                    .await
             }));
         }
         for _ in 0..200 {
@@ -7260,7 +7246,6 @@ mod test {
             served,
             addr,
             true,
-            crate::server::ConnectionOrigin::Rendezvous,
             Default::default(),
         )
         .await;
@@ -7304,15 +7289,8 @@ mod test {
         let (mut controller, (accepted, addr)) = (controller.unwrap(), accepted.unwrap());
         let served = Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr));
         let handshake = tokio::spawn(async move {
-            crate::server::create_tcp_connection(
-                server,
-                served,
-                addr,
-                true,
-                crate::server::ConnectionOrigin::Rendezvous,
-                Default::default(),
-            )
-            .await
+            crate::server::create_tcp_connection(server, served, addr, true, Default::default())
+                .await
         });
         let n = MAX_UNAUTHORIZED_MESSAGE + 1;
         controller
@@ -7326,6 +7304,85 @@ mod test {
             Err(_) => panic!("the handshake waited for a payload the header should have refused"),
         }
         assert_eq!(unauthorized_count(), 0);
+    }
+
+    /// The next message of the device as a controller without a key reads it, `None` at the end
+    /// of the connection.
+    async fn message_to(controller: &mut Stream) -> Option<Message> {
+        let bytes = controller.next().await?.unwrap();
+        Some(Message::parse_from_bytes(&bytes).unwrap())
+    }
+
+    /// A controller at `from` on the port for direct IP access of a device with the IP whitelist
+    /// `whitelist`. Returns the controller's end and the task that serves the connection.
+    async fn direct_incoming(
+        from: &str,
+        whitelist: &'static str,
+    ) -> (Stream, tokio::task::JoinHandle<ResultType<()>>) {
+        let (served, controller, _) = stalled_incoming().await;
+        let device = tokio::spawn(crate::server::create_direct_connection(
+            crate::server::new_for_test(),
+            served,
+            from.parse().unwrap(),
+            whitelist,
+            true,
+        ));
+        (controller, device)
+    }
+
+    // The listener takes IPv4 and IPv6 on one socket and reports an IPv4 address in its IPv6
+    // form, so both forms are addresses it may hand on.
+    #[tokio::test]
+    async fn test_direct_access_tells_a_blocked_address_nothing_but_the_refusal() {
+        let _serial = UNAUTHORIZED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        for from in ["192.0.2.7:1", "[::ffff:192.0.2.7]:1", "[2001:db8::7]:1"] {
+            let (mut controller, device) = direct_incoming(from, "192.0.2.8,198.51.100.0/24").await;
+            let only = message_to(&mut controller).await.unwrap();
+            assert_eq!(only.login_response().error(), LOGIN_MSG_IP_BLOCKED, "{from}");
+            assert!(message_to(&mut controller).await.is_none(), "{from}");
+            assert!(device.await.unwrap().is_err(), "{from}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_direct_access_starts_the_handshake_with_an_allowed_address() {
+        let _serial = UNAUTHORIZED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        for (from, whitelist) in [
+            ("192.0.2.7:1", "192.0.2.7"),
+            ("[::ffff:192.0.2.7]:1", "192.0.2.0/24"),
+            ("192.0.2.7:1", ""),
+        ] {
+            let (mut controller, device) = direct_incoming(from, whitelist).await;
+            let first = message_to(&mut controller).await.unwrap();
+            assert!(first.has_signed_id(), "{from}, whitelist {whitelist:?}");
+            drop(controller);
+            assert!(device.await.unwrap().is_err(), "{from}, whitelist {whitelist:?}");
+        }
+    }
+
+    // The clock is paused once the device waits for the answer to its identity, so the time it
+    // gives the controller for that passes at once.
+    #[tokio::test]
+    async fn test_a_controller_without_encryption_is_refused_with_the_reason() {
+        if Config::get_bool_option(OPTION_ALLOW_UNENCRYPTED_SESSIONS) {
+            return;
+        }
+        let _serial = UNAUTHORIZED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (served, mut controller, addr) = stalled_incoming().await;
+        let server = crate::server::new_for_test();
+        let device = tokio::spawn(crate::server::create_tcp_connection(
+            server,
+            served,
+            addr,
+            true,
+            Default::default(),
+        ));
+        assert!(message_to(&mut controller).await.unwrap().has_signed_id());
+        time::pause();
+        let last = message_to(&mut controller).await.unwrap();
+        assert_eq!(last.login_response().error(), UNENCRYPTED_SESSION_REFUSED);
+        assert!(message_to(&mut controller).await.is_none());
+        assert!(device.await.unwrap().is_err());
     }
 
     #[cfg(feature = "flutter")]
@@ -7478,6 +7535,35 @@ mod test {
         }
         // Keys belonging to other peers are left alone.
         assert!(m.contains_key("someone-else"));
+    }
+
+    #[test]
+    fn test_ip_whitelist_blocks() {
+        for (ip, whitelist, blocked) in [
+            ("192.0.2.7", "192.0.2.7", false),
+            ("192.0.2.7", "192.0.2.8", true),
+            ("192.0.2.7", "192.0.2.0/24", false),
+            ("192.0.2.7", "198.51.100.0/24", true),
+            ("192.0.2.7", "198.51.100.0/24,192.0.2.7", false),
+            ("192.0.2.7", "198.51.100.0/24,192.0.2.8", true),
+            ("2001:db8::7", "192.0.2.0/24,2001:db8::/32", false),
+            ("2001:db8::7", "192.0.2.0/24", true),
+            // A list without an entry blocks nobody.
+            ("192.0.2.7", "", false),
+            ("192.0.2.7", ",", false),
+            // This entry opens the list to every address.
+            ("192.0.2.7", "0.0.0.0", false),
+            ("192.0.2.7", "198.51.100.0/24,0.0.0.0", false),
+            // An entry that is no address covers none.
+            ("192.0.2.7", "no address", true),
+            ("192.0.2.7", "no address,192.0.2.7", false),
+        ] {
+            assert_eq!(
+                whitelist_blocks(whitelist, ip.parse().unwrap()),
+                blocked,
+                "{ip}, whitelist {whitelist:?}"
+            );
+        }
     }
 
     #[test]
@@ -7839,6 +7925,35 @@ mod test {
 
         for (conn_type, messages) in cases {
             assert_scopes(conn_type, messages);
+        }
+    }
+
+    #[test]
+    fn window_view_messages_are_limited_to_remote_sessions() {
+        let messages = || {
+            [
+                (
+                    misc_msg(|m| m.set_window_request(WindowRequest::new())),
+                    "misc.window_request",
+                ),
+                (
+                    misc_msg(|m| m.set_window_list(WindowList::new())),
+                    "misc.window_list",
+                ),
+                (
+                    misc_msg(|m| m.set_window_rect(WindowRect::new())),
+                    "misc.window_rect",
+                ),
+            ]
+        };
+        assert_scopes(AuthConnType::Remote, messages().map(|(m, _)| (m, None)));
+        for conn_type in [
+            AuthConnType::FileTransfer,
+            AuthConnType::Terminal,
+            AuthConnType::ViewCamera,
+            AuthConnType::PortForward,
+        ] {
+            assert_scopes(conn_type, messages().map(|(m, name)| (m, Some(name))));
         }
     }
 

@@ -5,13 +5,15 @@ void main() {
   group('patched build labels', () {
     test('label names the base version and says the updater is off', () {
       expect(kPatchedBuildLabel, contains('1.5.0'));
-      expect(kPatchedBuildLabel, contains('Oct 2026'));
+      expect(kPatchedBuildLabel, contains('Dec 2026'));
       expect(kPatchedBuildLabel, contains('updater disabled'));
     });
 
     test('updater note explains why updates are off', () {
       expect(kPatchedBuildUpdaterNote, contains('disabled'));
       expect(kPatchedBuildUpdaterNote, contains('patches'));
+      expect(kPatchedBuildUpdaterNote,
+          contains('encryption of direct IP sessions, window view'));
     });
   });
 
@@ -59,6 +61,32 @@ void main() {
     test('nothing enabled is simply off', () {
       expect(whitelistStatus(directIpEnabled: false, entries: const []),
           WhitelistStatus.off);
+    });
+  });
+
+  group('sessionQuestion', () {
+    test('an unencrypted connection asks whether to continue', () {
+      expect(sessionQuestion('insecure-connection-nocancel-hasclose'),
+          (answerKey: 'continue-insecure-connection', goOnLabel: 'Continue'));
+    });
+
+    test('an unknown and a changed device key ask for trust', () {
+      expect(sessionQuestion('direct-key-first-use-nocancel-hasclose'),
+          (answerKey: 'trust-direct-key', goOnLabel: 'Trust'));
+      expect(sessionQuestion('direct-key-changed-nocancel-hasclose'),
+          (answerKey: 'trust-direct-key', goOnLabel: 'Trust the new key'));
+    });
+
+    test('every other message box asks neither', () {
+      for (final type in [
+        'error',
+        'success',
+        'connecting',
+        'input-password',
+        'custom-nocancel-nook-hasclose',
+      ]) {
+        expect(sessionQuestion(type), isNull, reason: type);
+      }
     });
   });
 
@@ -129,10 +157,38 @@ void main() {
       expect(text, contains('Meshnet'));
     });
 
-    test('troubleshooting covers the failures met during the setup', () {
+    test('a session is described as encrypted by RustDesk and by the tunnel',
+        () {
+      for (final text in allTexts) {
+        expect(text, isNot(contains('unencrypted connection')), reason: text);
+      }
+      expect(kMeshnetGuidePhoneToPcSteps.join(' '),
+          contains('"Direct and encrypted connection"'));
+      expect(kMeshnetGuideSecurity.first,
+          allOf(contains('by RustDesk itself'), contains('Meshnet tunnel')));
+    });
+
+    test('the first connection of each direction compares the fingerprint', () {
+      for (final steps in [
+        kMeshnetGuidePhoneToPcSteps,
+        kMeshnetGuidePcToPhoneSteps,
+      ]) {
+        final step = steps.singleWhere((step) => step.contains('fingerprint'));
+        expect(step, startsWith('First connection only'));
+        expect(step, contains('"Unknown device key"'));
+        expect(step, contains('Settings, About'));
+        expect(step, contains('"Trust" only if the two are equal'));
+      }
+    });
+
+    test('troubleshooting covers every message that ends or stops a session',
+        () {
       final leads = kMeshnetGuideHints.map((item) => item.lead).join(' ');
       expect(leads, contains('Failed to connect'));
       expect(leads, contains('encrypted sessions only'));
+      expect(leads, contains('offers no encryption on direct IP access'));
+      expect(leads, contains('Unknown device key'));
+      expect(leads, contains('Device key changed'));
       expect(leads, contains('Your IP is blocked'));
       expect(leads, contains('Your ID is blocked'));
       expect(leads, contains('requires users to log in'));
@@ -140,6 +196,26 @@ void main() {
       expect(timeout, contains('split tunneling'));
       expect(timeout, contains('re-linked'));
       expect(timeout, contains('Meshnet off and on'));
+    });
+
+    test('a refusal is put down to its own cause', () {
+      String hint(String lead) => kMeshnetGuideHints
+          .singleWhere((item) => item.lead.contains(lead))
+          .text;
+      expect(hint('encrypted sessions only'), contains('patched build'));
+      expect(hint('encrypted sessions only'), isNot(contains('whitelist')));
+      expect(hint('Your IP is blocked'), contains('whitelist'));
+      expect(hint('Your IP is blocked'), contains('re-linked'));
+      expect(kMeshnetGuidePcToPhoneSteps.last,
+          contains('"Your IP is blocked by the peer"'));
+    });
+
+    test('the IP whitelist is described as hiding the device from strangers',
+        () {
+      final term =
+          kMeshnetGuideTerms.singleWhere((item) => item.lead == 'IP whitelist');
+      expect(term.text, contains('learns nothing about this device'));
+      expect(term.text, contains('neither its RustDesk ID nor its key'));
     });
 
     test('the ID whitelist is described as checked on every connection', () {

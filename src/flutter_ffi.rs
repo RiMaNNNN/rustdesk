@@ -2909,6 +2909,11 @@ pub fn session_set_common(session_id: SessionID, key: String, value: String) {
             s.continue_insecure_connection(value == "Y");
             return;
         }
+        if key == "trust-direct-key" {
+            s.trust_direct_key(value == "Y");
+            return;
+        }
+        s.request_window_view(&key, &value);
     }
 }
 

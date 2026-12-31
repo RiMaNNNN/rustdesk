@@ -217,9 +217,16 @@ impl<T: InvokeUiSession> Remote<T> {
                 };
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
-                if !is_secured
+                if (!is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
-                    && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
+                    && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await)
+                    || !client::confirm_direct_key(
+                        &self.handler,
+                        &mut self.receiver,
+                        &mut peer,
+                        pk.as_deref(),
+                    )
+                    .await
                 {
                     self.send_close_reason(&mut peer, "").await;
                     if kcp.is_some() {
@@ -2263,6 +2270,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::FollowCurrentDisplay(d_idx)) => {
                         self.handler.set_current_display(d_idx);
                     }
+                    Some(misc::Union::WindowList(list)) => self.handler.set_window_list(&list),
+                    Some(misc::Union::WindowRect(rect)) => self.handler.set_window_rect(&rect),
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
@@ -3012,6 +3021,41 @@ mod tests {
             arrives(&mut far).await,
             "a clipboard after the login was held back"
         );
+    }
+
+    // The device behind an untrusted key gets no login to learn the password from. The close
+    // reason is all that may reach it, unless the closed connection takes that along.
+    #[tokio::test]
+    async fn an_untrusted_key_ends_the_session_before_its_login() {
+        use crate::client::direct_key_tests::{listening_device, unencrypted_sessions_allowed};
+        if unencrypted_sessions_allowed() {
+            return;
+        }
+        let (peer, _pk, received) = listening_device().await;
+        let (sender, receiver) = mpsc::unbounded_channel::<Data>();
+        let handler = Session::<FlutterHandler>::default();
+        {
+            let mut lc = handler.lc.write().unwrap();
+            lc.id = peer;
+            lc.conn_type = ConnType::TERMINAL;
+        }
+        let mut remote = Remote::new(handler, receiver, sender.clone());
+        let user = async {
+            loop {
+                sender.send(Data::TrustDirectKey(false)).ok();
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            ended = timeout(3000, remote.io_loop("", "", 1)) => {
+                assert!(ended.is_ok(), "the session went on");
+            }
+            _ = user => {}
+        }
+        let received = received.await.unwrap();
+        assert!(received
+            .iter()
+            .all(|m| matches!(m, message::Union::Misc(m) if m.has_close_reason())));
     }
 }
 

@@ -712,7 +712,12 @@ message PublicKey {
   uint32 kx_version = 3;
 }
 
-message SignedId { bytes id = 1; }
+message SignedId {
+  bytes id = 1;
+  // The sender's long-term signing key, under which `id` verifies. On direct IP access no ID
+  // server vouches for the sender, so the controller compares this key with the one it stored.
+  bytes pk = 1001;
+}
 
 message AudioFormat {
   uint32 sample_rate = 1;
@@ -824,6 +829,56 @@ message MessageQuery {
   int32 switch_display = 1;
 }
 
+// The window view: the controller shows one window of the controlled PC. All coordinates are
+// physical pixels in the space of `DisplayInfo.x` and `DisplayInfo.y`.
+
+// A window that can be viewed. `id` names it in the requests, `title` is its caption, `app` the
+// name of its program.
+message WindowInfo {
+  uint64 id = 1;
+  string title = 2;
+  string app = 3;
+  bool minimized = 4;
+}
+
+// Front to back.
+message WindowList {
+  repeated WindowInfo windows = 1;
+}
+
+// Brings a window to the front and follows it from then on. `fit_width` and `fit_height`: the
+// wanted size of the window's visible frame in pixels at 96 DPI; both 0 keep the window's size.
+message WindowFocus {
+  uint64 id = 1;
+  int32 fit_width = 2;
+  int32 fit_height = 3;
+}
+
+// Controller to controlled. `list` is answered with a `WindowList`, `focus` with a `WindowRect`;
+// `release` ends the view and puts a fitted window back in its old place.
+message WindowRequest {
+  oneof union {
+    bool list = 1;
+    WindowFocus focus = 2;
+    bool release = 3;
+  }
+}
+
+// Controlled to controller, after a focus and at every change: the rectangle around the followed
+// window and its menus and dialogs, or the whole display while the lock screen or a consent prompt
+// covers the desktop. `display` is the index of the display that holds the centre. `closed` ends
+// the view: the window is gone, another connection follows a window now, or the PC refused a focus,
+// and then `id` is the window that was asked for.
+message WindowRect {
+  uint64 id = 1;
+  int32 display = 2;
+  sint32 x = 3;
+  sint32 y = 4;
+  int32 width = 5;
+  int32 height = 6;
+  bool closed = 7;
+}
+
 message Misc {
   oneof union {
     ChatMessage chat_message = 4;
@@ -867,6 +922,9 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    WindowRequest window_request = 1001;
+    WindowList window_list = 1002;
+    WindowRect window_rect = 1003;
   }
 }
 

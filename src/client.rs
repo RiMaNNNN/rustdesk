@@ -117,7 +117,23 @@ pub const LOGIN_MSG_2FA_WRONG: &str = "Wrong 2FA Code";
 pub const REQUIRE_2FA: &'static str = "2FA Required";
 pub const LOGIN_MSG_NO_PASSWORD_ACCESS: &str = "No Password Access";
 pub const LOGIN_MSG_OFFLINE: &str = "Offline";
+/// Login error of a device whose IP whitelist does not hold the controller's address.
+pub const LOGIN_MSG_IP_BLOCKED: &str = "Your ip is blocked by the peer";
 pub const LOGIN_SCREEN_WAYLAND: &str = "Wayland login screen is not supported";
+
+/// Option of a device that lets it take part in sessions without RustDesk-level encryption, as
+/// the controller of a direct IP connection and as the controlled device alike. Absent or
+/// anything but "Y" (the default) refuses them.
+pub const OPTION_ALLOW_UNENCRYPTED_SESSIONS: &str = "allow-unencrypted-sessions";
+/// Peer option with the long-term public key (base64) the user trusts for a direct IP peer.
+pub const OPTION_DIRECT_ACCESS_PK: &str = "direct-access-pk";
+/// Connection error for a direct IP peer that sent no valid identity. "not allowed" also keeps
+/// `check_if_retry` from trying again: the other device has to change first.
+pub const DIRECT_ENCRYPTION_UNAVAILABLE: &str = "The other device offers no encryption on direct IP access. It needs the same patched build of RustDesk as this device: an unencrypted session is not allowed.";
+/// How often a connection gets a message while the user compares fingerprints. The other device
+/// closes one that is silent for 30 seconds.
+const DIRECT_KEY_KEEP_ALIVE: Duration = Duration::from_secs(10);
+
 #[cfg(target_os = "linux")]
 pub const SCRAP_UBUNTU_HIGHER_REQUIRED: &str = "ubuntu-21-04-required";
 #[cfg(target_os = "linux")]
@@ -359,6 +375,9 @@ impl Client {
     const CLIENT_CLIPBOARD_NAME: &'static str = "client-clipboard";
 
     /// Start a new connection.
+    ///
+    /// For a peer dialled by IP address the returned key is the one that the peer offered: nobody
+    /// has vouched for it, so the caller runs [`confirm_direct_key`] before any login message.
     pub async fn start(
         peer: &str,
         key: &str,
@@ -424,34 +443,22 @@ impl Client {
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
+        let allow_unencrypted = config::option2bool(
+            OPTION_ALLOW_UNENCRYPTED_SESSIONS,
+            &crate::ui_interface::get_option(OPTION_ALLOW_UNENCRYPTED_SESSIONS),
+        );
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
-            return Ok((
-                (
-                    connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
-                        .await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
-                (0, "".to_owned()),
-                false,
-            ));
+            let mut conn =
+                connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT).await?;
+            let pk = Self::secure_direct_connection(&mut conn, allow_unencrypted).await?;
+            return Ok(((conn, true, pk, None, "TCP"), (0, "".to_owned()), false));
         }
         // Allow connect to {domain}:{port}
         if hbb_common::is_domain_port_str(peer) {
-            return Ok((
-                (
-                    connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
-                (0, "".to_owned()),
-                false,
-            ));
+            let mut conn = connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?;
+            let pk = Self::secure_direct_connection(&mut conn, allow_unencrypted).await?;
+            return Ok(((conn, true, pk, None, "TCP"), (0, "".to_owned()), false));
         }
 
         let other_server = interface.get_lch().read().unwrap().other_server.clone();
@@ -1774,6 +1781,65 @@ impl Client {
         Ok(option_pk)
     }
 
+    /// Encrypt a direct IP connection. No ID server vouches for the peer here: the peer names
+    /// its long-term key itself, and [`confirm_direct_key`] decides whether to trust that key.
+    ///
+    /// # Arguments
+    ///
+    /// * `conn` - The connection to the peer, with no message sent or read yet.
+    /// * `allow_unencrypted` - This device's `allow-unencrypted-sessions` option: the connection
+    ///   then stays as it is, and nothing is read from it.
+    ///
+    /// Returns the peer's long-term public key, or `None` for a connection left unencrypted. A
+    /// peer that does not offer encryption is an error, never an unencrypted session. So is one
+    /// whose IP whitelist blocks this device, and that error starts with [`LOGIN_MSG_IP_BLOCKED`].
+    pub(crate) async fn secure_direct_connection(
+        conn: &mut Stream,
+        allow_unencrypted: bool,
+    ) -> ResultType<Option<Vec<u8>>> {
+        if allow_unencrypted {
+            return Ok(None);
+        }
+        let first = match timeout(READ_TIMEOUT, conn.next()).await {
+            Ok(Some(res)) => Message::parse_from_bytes(&res?).unwrap_or_default(),
+            _ => Message::new(),
+        };
+        let si = first.signed_id();
+        let identity = sign::PublicKey::from_slice(&si.pk)
+            .and_then(|pk| Some((pk, decode_id_pk_dtls(&si.id, &pk).ok()?)));
+        // The ID in the identity is not compared: the user reached this peer by its address.
+        let Some((their_pk, (_, their_pk_b, _, kx_version))) = identity else {
+            // The peer gets no answer: an empty one would let it go on without encryption.
+            // Nothing vouches for the peer yet, so this refusal is its only text that is shown.
+            if first.login_response().error() == LOGIN_MSG_IP_BLOCKED {
+                // "not allowed" keeps `check_if_retry` from trying again.
+                bail!("{LOGIN_MSG_IP_BLOCKED}: the address you connect from is not allowed by the IP whitelist of the other device.");
+            }
+            bail!(DIRECT_ENCRYPTION_UNAVAILABLE);
+        };
+        let (asymmetric_value, symmetric_value, key) = create_symmetric_key_msg(their_pk_b);
+        let picked = hbb_common::tcp::kx_version_for(kx_version);
+        let mut msg_out = Message::new();
+        msg_out.set_public_key(PublicKey {
+            asymmetric_value: asymmetric_value.clone(),
+            symmetric_value,
+            kx_version: picked,
+            ..Default::default()
+        });
+        timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
+        conn.set_negotiated_key(
+            key,
+            true,
+            &hbb_common::tcp::KxTranscript {
+                initiator_pk: &asymmetric_value,
+                responder_pk: &their_pk_b,
+                advertised: kx_version,
+                picked,
+            },
+        )?;
+        Ok(Some(their_pk.0.to_vec()))
+    }
+
     /// Request a relay connection to the server.
     async fn request_relay(
         peer: &str,
@@ -2868,7 +2934,8 @@ pub struct LoginConfigHandler {
     pub(crate) port_forward_mux: bool,
     /// Held by a port-forward mapping from filling `port_forward` and `hash`
     /// until its login is built from them; a window's mappings log in
-    /// concurrently.
+    /// concurrently. Also held while one of them asks about the key of a
+    /// direct IP peer.
     pub(crate) port_forward_login_turn: Arc<hbb_common::tokio::sync::Mutex<()>>,
     pub version: i64,
     features: Option<Features>,
@@ -3674,6 +3741,9 @@ impl LoginConfigHandler {
 
     /// Handle peer info.
     ///
+    /// The trusted key of a direct IP peer is carried over from memory into the configuration that
+    /// is saved here, unless the file of the peer holds one.
+    ///
     /// # Arguments
     ///
     /// * `username` - The name of the peer.
@@ -3690,6 +3760,14 @@ impl LoginConfigHandler {
         };
         let mut config = self.load_config();
         config.info = serde;
+        // Listing the recent peers removes the file of a peer without a platform, which this one
+        // was until now: a key trusted during this first connection may only be left in memory.
+        if let Some(pk) = self.config.options.get(OPTION_DIRECT_ACCESS_PK) {
+            config
+                .options
+                .entry(OPTION_DIRECT_ACCESS_PK.to_owned())
+                .or_insert_with(|| pk.clone());
+        }
         let password = self.password.clone();
         let password0 = config.password.clone();
         let remember = self.remember;
@@ -5008,6 +5086,8 @@ pub enum Data {
     NewVoiceCall,
     CloseVoiceCall,
     ContinueInsecureConnection,
+    /// From `Session::trust_direct_key`: whether the user trusts the key of a direct IP peer.
+    TrustDirectKey(bool),
     ResetDecoder(Option<usize>),
     RenameFile((i32, String, String, bool)),
     TakeScreenshot((i32, String)),
@@ -5032,6 +5112,133 @@ pub async fn confirm_insecure_connection(
         }
     }
     false
+}
+
+/// How the key a direct IP peer offers compares with the one stored for its address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectKeyPin {
+    /// The stored key.
+    Match,
+    /// No key is stored for this address.
+    FirstUse,
+    /// The stored value is another key, or no key at all.
+    Changed,
+}
+
+/// Compare the key a direct IP peer offers with the one stored for its address.
+///
+/// # Arguments
+///
+/// * `stored` - The peer option `direct-access-pk`: a key in base64, empty when there is none.
+/// * `offered` - The long-term public key the peer proved to hold.
+///
+/// Returns how the two compare.
+pub fn direct_key_pin(stored: &str, offered: &[u8]) -> DirectKeyPin {
+    if stored.is_empty() {
+        return DirectKeyPin::FirstUse;
+    }
+    match crate::decode64(stored) {
+        Ok(key) if key == offered => DirectKeyPin::Match,
+        _ => DirectKeyPin::Changed,
+    }
+}
+
+/// Decide whether the session with a direct IP peer goes on. The key stored for the address
+/// passes silently; an unknown or a changed key is the user's choice, and is stored on a yes.
+///
+/// # Arguments
+///
+/// * `interface` - The session: it shows the question and holds the stored key.
+/// * `receiver` - The session's queue, where the user's answer arrives.
+/// * `conn` - The connection to the peer.
+/// * `pk` - The peer's long-term public key as `Client::start` returned it.
+///
+/// Returns `false` when the session has to be closed. A peer reached through the ID server,
+/// which vouches for the key, and an unencrypted connection have nothing to compare and pass.
+pub async fn confirm_direct_key(
+    interface: &impl Interface,
+    receiver: &mut UnboundedReceiver<Data>,
+    conn: &mut Stream,
+    pk: Option<&[u8]>,
+) -> bool {
+    let Some(pk) = pk.filter(|_| crate::common::is_direct_ip_access(&interface.get_id())) else {
+        return true;
+    };
+    let lch = interface.get_lch();
+    let compare = || {
+        let stored = lch.read().unwrap().get_option(OPTION_DIRECT_ACCESS_PK);
+        direct_key_pin(&stored, pk)
+    };
+    if compare() == DirectKeyPin::Match {
+        return true;
+    }
+    // The mappings of a port-forward window connect at the same time and share the question and
+    // its answer, so they ask in turn: the key the first one stores may settle it for the next.
+    let turn = lch.read().unwrap().port_forward_login_turn.clone();
+    let _turn = turn.lock().await;
+    let pin = compare();
+    if pin == DirectKeyPin::Match {
+        return true;
+    }
+    if !ask_direct_key(interface, receiver, conn, pin, pk).await {
+        return false;
+    }
+    lch.write()
+        .unwrap()
+        .set_option(OPTION_DIRECT_ACCESS_PK.to_owned(), crate::encode64(pk));
+    true
+}
+
+/// Show the key of a direct IP peer to the user and wait for the answer.
+///
+/// # Arguments
+///
+/// * `interface`, `receiver`, `conn` - As for [`confirm_direct_key`].
+/// * `pin` - Whether the key is unknown or has changed.
+/// * `pk` - The key.
+///
+/// Returns whether the user trusts the key; closing the session is a no.
+async fn ask_direct_key(
+    interface: &impl Interface,
+    receiver: &mut UnboundedReceiver<Data>,
+    conn: &mut Stream,
+    pin: DirectKeyPin,
+    pk: &[u8],
+) -> bool {
+    // An answer that is already here belongs to an earlier question.
+    while let Ok(data) = receiver.try_recv() {
+        if matches!(data, Data::Close) {
+            return false;
+        }
+    }
+    let fingerprint = crate::common::pk_to_fingerprint(pk.to_vec());
+    if pin == DirectKeyPin::Changed {
+        interface.msgbox(
+            "direct-key-changed-nocancel-hasclose",
+            "Device key changed",
+            &format!("The key of the device at this address differs from the stored one. This happens after a reinstall of RustDesk on that device, or when another device answers at this address.\n\nFingerprint of the new key:\n{fingerprint}\n\nDisconnect unless you know why the key changed."),
+            "",
+        );
+    } else {
+        interface.msgbox(
+            "direct-key-first-use-nocancel-hasclose",
+            "Unknown device key",
+            &format!("This is the first encrypted connection to this address.\n\nFingerprint of the device's key:\n{fingerprint}\n\nCompare it with the fingerprint shown in the settings of that device, under About. Trust the key only if the two are equal."),
+            "",
+        );
+    }
+    loop {
+        tokio::select! {
+            data = receiver.recv() => match data {
+                Some(Data::TrustDirectKey(trusted)) => return trusted,
+                Some(Data::Close) | None => return false,
+                _ => {}
+            },
+            _ = tokio::time::sleep(DIRECT_KEY_KEEP_ALIVE) => {
+                allow_err!(conn.send(&Message::new()).await);
+            }
+        }
+    }
 }
 
 /// Keycode for key events.
@@ -5973,5 +6180,416 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod direct_key_tests {
+    use super::*;
+    use hbb_common::{
+        sodiumoxide::crypto::box_,
+        tcp::{Encrypt, KxTranscript, KX_VERSION_LATEST},
+        tokio::{
+            net::TcpStream,
+            sync::mpsc::UnboundedSender,
+            task::{yield_now, JoinHandle},
+        },
+    };
+    use std::future::{pending, Future};
+
+    const DIRECT_PEER: &str = "192.0.2.1";
+
+    /// A session that keeps the type, the title and the text of every box it is asked to show.
+    #[derive(Clone)]
+    pub(crate) struct Ui {
+        lc: Arc<RwLock<LoginConfigHandler>>,
+        boxes: Arc<Mutex<Vec<[String; 3]>>>,
+    }
+
+    #[async_trait]
+    impl Interface for Ui {
+        fn send(&self, _data: Data) {}
+        fn msgbox(&self, msgtype: &str, title: &str, text: &str, _link: &str) {
+            let shown = [msgtype, title, text].map(str::to_owned);
+            self.boxes.lock().unwrap().push(shown);
+        }
+        fn handle_login_error(&self, _err: &str) -> bool {
+            false
+        }
+        fn handle_peer_info(&self, _pi: PeerInfo) {}
+        fn set_multiple_windows_session(&self, _sessions: Vec<WindowsSession>) {}
+        async fn handle_hash(&self, _pass: &str, _hash: Hash, _peer: &mut Stream) -> bool {
+            false
+        }
+        async fn handle_login_from_ui(
+            &self,
+            _os_username: String,
+            _os_password: String,
+            _password: String,
+            _remember: bool,
+            _peer: &mut Stream,
+        ) {
+        }
+        async fn handle_test_delay(&self, _t: TestDelay, _peer: &mut Stream) {}
+        fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
+            self.lc.clone()
+        }
+    }
+
+    /// The session with `peer`, for which `stored` is the peer option with the trusted key.
+    pub(crate) fn session(peer: &str, stored: &str) -> Ui {
+        let mut lc = LoginConfigHandler::default();
+        lc.id = peer.to_owned();
+        lc.config
+            .options
+            .insert(OPTION_DIRECT_ACCESS_PK.to_owned(), stored.to_owned());
+        Ui {
+            lc: Arc::new(RwLock::new(lc)),
+            boxes: Default::default(),
+        }
+    }
+
+    /// What `question` returns when the user gives `answer` once a box shows.
+    pub(crate) async fn answered<T>(
+        ui: &Ui,
+        tx: UnboundedSender<Data>,
+        answer: Data,
+        question: impl Future<Output = T>,
+    ) -> T {
+        let user = async {
+            while ui.boxes.lock().unwrap().is_empty() {
+                yield_now().await;
+            }
+            tx.send(answer).ok();
+            pending().await
+        };
+        tokio::select! {
+            result = question => result,
+            never = user => never,
+        }
+    }
+
+    /// Whether the PC the tests run on has the option for sessions without encryption, which
+    /// `Client::start` reads.
+    pub(crate) fn unencrypted_sessions_allowed() -> bool {
+        crate::ui_interface::get_option(OPTION_ALLOW_UNENCRYPTED_SESSIONS) == "Y"
+    }
+
+    /// (the controller's end, the device's end) of one loopback connection.
+    async fn loopback() -> (Stream, Stream) {
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (controller, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (accepted, controller_addr) = accepted.unwrap();
+        (
+            Stream::from(controller.unwrap(), addr),
+            Stream::from(accepted, controller_addr),
+        )
+    }
+
+    /// The first message of a device: its key `box_pk` for this connection signed by `signer`,
+    /// and `pk` as its long-term key.
+    fn identity(pk: &[u8], signer: &sign::SecretKey, box_pk: &box_::PublicKey) -> Vec<u8> {
+        let id_pk = IdPk {
+            id: "123456789".to_owned(),
+            pk: box_pk.0.to_vec().into(),
+            kx_version: KX_VERSION_LATEST,
+            ..Default::default()
+        };
+        let mut msg = Message::new();
+        msg.set_signed_id(SignedId {
+            id: sign::sign(&id_pk.write_to_bytes().unwrap(), signer).into(),
+            pk: pk.to_vec().into(),
+            ..Default::default()
+        });
+        msg.write_to_bytes().unwrap()
+    }
+
+    /// The first message of a device that turns its controller away with `error`.
+    fn login_error(error: &str) -> Vec<u8> {
+        let mut res = LoginResponse::new();
+        res.set_error(error.to_owned());
+        let mut msg = Message::new();
+        msg.set_login_response(res);
+        msg.write_to_bytes().unwrap()
+    }
+
+    fn probe(time: i64) -> Message {
+        let mut msg = Message::new();
+        msg.set_test_delay(TestDelay {
+            time,
+            ..Default::default()
+        });
+        msg
+    }
+
+    async fn probe_from(stream: &mut Stream) -> i64 {
+        let bytes = stream.next().await.unwrap().unwrap();
+        Message::parse_from_bytes(&bytes).unwrap().test_delay().time
+    }
+
+    /// The handshake of a device with the long-term key pair `pk`, `sk`: it keys `stream` with
+    /// the controller's answer.
+    async fn key_device(stream: &mut Stream, pk: &sign::PublicKey, sk: &sign::SecretKey) {
+        let (box_pk, box_sk) = box_::gen_keypair();
+        stream
+            .send_raw(identity(&pk.0, sk, &box_pk))
+            .await
+            .unwrap();
+        let bytes = stream.next().await.unwrap().unwrap();
+        let msg_in = Message::parse_from_bytes(&bytes).unwrap();
+        let answer = msg_in.public_key();
+        let key =
+            Encrypt::decode(&answer.symmetric_value, &answer.asymmetric_value, &box_sk).unwrap();
+        let transcript = KxTranscript {
+            initiator_pk: &answer.asymmetric_value,
+            responder_pk: &box_pk.0,
+            advertised: KX_VERSION_LATEST,
+            picked: answer.kx_version,
+        };
+        stream.set_negotiated_key(key, false, &transcript).unwrap();
+    }
+
+    /// A device that listens on loopback and asks its controller for a login. Returns its
+    /// address, its long-term key and every message the controller sends after the handshake.
+    pub(crate) async fn listening_device(
+    ) -> (String, sign::PublicKey, JoinHandle<Vec<message::Union>>) {
+        let (pk, sk) = sign::gen_keypair();
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
+        let peer = listener.local_addr().unwrap().to_string();
+        let received = tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            let mut stream = Stream::from(stream, addr);
+            key_device(&mut stream, &pk, &sk).await;
+            let mut hash = Message::new();
+            hash.set_hash(Hash::new());
+            stream.send(&hash).await.unwrap();
+            let mut received = Vec::new();
+            while let Some(Ok(bytes)) = stream.next().await {
+                received.extend(Message::parse_from_bytes(&bytes).unwrap().union);
+            }
+            received
+        });
+        (peer, pk, received)
+    }
+
+    #[tokio::test]
+    async fn test_a_direct_connection_is_encrypted_and_names_the_key_of_the_device() {
+        let (pk, sk) = sign::gen_keypair();
+        let (mut conn, mut stream) = loopback().await;
+        let (offered, _) = tokio::join!(
+            Client::secure_direct_connection(&mut conn, false),
+            key_device(&mut stream, &pk, &sk),
+        );
+        assert!(offered.unwrap().as_deref() == Some(&pk.0[..]));
+        assert!(conn.is_secured());
+        conn.send(&probe(1)).await.unwrap();
+        stream.send(&probe(2)).await.unwrap();
+        assert_eq!(probe_from(&mut conn).await, 2);
+        assert_eq!(probe_from(&mut stream).await, 1);
+    }
+
+    /// The error of the controller's handshake on `conn`, empty when there was none.
+    async fn refusal(conn: &mut Stream) -> String {
+        match Client::secure_direct_connection(conn, false).await {
+            Ok(_) => String::new(),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_device_without_a_valid_identity_is_refused_and_gets_no_answer() {
+        let (pk, sk) = sign::gen_keypair();
+        let (_, other_sk) = sign::gen_keypair();
+        let (box_pk, _) = box_::gen_keypair();
+        let mut hash = Message::new();
+        hash.set_hash(Hash::new());
+        let own_words = format!("{LOGIN_MSG_IP_BLOCKED}. Call this number.");
+        for (case, first) in [
+            ("another message", hash.write_to_bytes().unwrap()),
+            ("another login error", login_error("Call this number.")),
+            ("the refusal with more words", login_error(&own_words)),
+            ("not a message", vec![0xff; 4]),
+            ("no key", identity(&[], &sk, &box_pk)),
+            ("a key of a wrong length", identity(&pk.0[1..], &sk, &box_pk)),
+            ("signed by another key", identity(&pk.0, &other_sk, &box_pk)),
+        ] {
+            let (mut conn, mut stream) = loopback().await;
+            stream.send_raw(first).await.unwrap();
+            assert_eq!(refusal(&mut conn).await, DIRECT_ENCRYPTION_UNAVAILABLE, "{case}");
+            assert!(!conn.is_secured(), "{case}");
+            drop(conn);
+            assert!(!matches!(stream.next().await, Some(Ok(_))), "{case}");
+        }
+    }
+
+    // The clock is paused, so the time a device has for its first message passes at once.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_silent_device_is_refused() {
+        let (mut conn, stream) = loopback().await;
+        assert_eq!(refusal(&mut conn).await, DIRECT_ENCRYPTION_UNAVAILABLE);
+        drop(stream);
+        assert_eq!(refusal(&mut conn).await, DIRECT_ENCRYPTION_UNAVAILABLE);
+    }
+
+    /// Whether the session tries again after the connection error `text`.
+    fn tried_again(text: &str) -> bool {
+        [true, false]
+            .into_iter()
+            .any(|relay| check_if_retry("error", "Connection Error", text, relay))
+    }
+
+    #[test]
+    fn test_a_device_without_encryption_is_not_tried_again() {
+        assert!(!tried_again(DIRECT_ENCRYPTION_UNAVAILABLE));
+    }
+
+    #[tokio::test]
+    async fn test_a_device_that_blocks_the_address_gives_the_reason_and_is_not_tried_again() {
+        let (mut conn, mut stream) = loopback().await;
+        let first = login_error(LOGIN_MSG_IP_BLOCKED);
+        stream.send_raw(first).await.unwrap();
+        let text = refusal(&mut conn).await;
+        assert!(text.starts_with(LOGIN_MSG_IP_BLOCKED), "{text}");
+        assert!(!tried_again(&text), "{text}");
+        assert!(!conn.is_secured());
+    }
+
+    #[tokio::test]
+    async fn test_the_option_leaves_a_direct_connection_as_it_is() {
+        let (mut conn, mut stream) = loopback().await;
+        stream.send(&probe(2)).await.unwrap();
+        let offered = Client::secure_direct_connection(&mut conn, true)
+            .await
+            .unwrap();
+        assert!(offered.is_none());
+        assert!(!conn.is_secured());
+        assert_eq!(probe_from(&mut conn).await, 2);
+    }
+
+    #[tokio::test]
+    async fn test_start_encrypts_a_connection_to_an_ip_address() {
+        let (peer, pk, _received) = listening_device().await;
+        let ((conn, direct, offered, _kcp, _type), _feedback) =
+            Client::start(&peer, "", "", ConnType::default(), session(&peer, ""))
+                .await
+                .unwrap();
+        assert!(direct);
+        assert_eq!(conn.is_secured(), !unencrypted_sessions_allowed());
+        assert!(offered == (!unencrypted_sessions_allowed()).then(|| pk.0.to_vec()));
+    }
+
+    #[test]
+    fn test_the_stored_key_decides_what_is_asked() {
+        let (offered, _) = sign::gen_keypair();
+        let (other, _) = sign::gen_keypair();
+        let pin = |stored: &str| direct_key_pin(stored, &offered.0);
+        assert_eq!(pin(""), DirectKeyPin::FirstUse);
+        assert_eq!(pin(&crate::encode64(offered.0)), DirectKeyPin::Match);
+        assert_eq!(pin(&crate::encode64(other.0)), DirectKeyPin::Changed);
+        assert_eq!(pin(&crate::encode64(&offered.0[1..])), DirectKeyPin::Changed);
+        assert_eq!(pin("not a key"), DirectKeyPin::Changed);
+    }
+
+    #[tokio::test]
+    async fn test_nothing_is_asked_when_there_is_nothing_to_decide() {
+        let (pk, _) = sign::gen_keypair();
+        let (mut conn, _stream) = loopback().await;
+        let (_, mut rx) = unbounded_channel();
+        for (case, peer, stored, offered) in [
+            ("known", DIRECT_PEER, crate::encode64(pk.0), Some(&pk.0[..])),
+            ("unencrypted", DIRECT_PEER, String::new(), None),
+            ("ID server", "123456789", String::new(), Some(&pk.0[..])),
+        ] {
+            let ui = session(peer, &stored);
+            let goes_on = confirm_direct_key(&ui, &mut rx, &mut conn, offered).await;
+            assert!(goes_on, "{case}");
+            assert!(ui.boxes.lock().unwrap().is_empty(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_key_the_user_does_not_trust_ends_the_session_and_is_not_stored() {
+        let (pk, _) = sign::gen_keypair();
+        let (other, _) = sign::gen_keypair();
+        let (mut conn, _stream) = loopback().await;
+        for (stored, msgtype, title) in [
+            (
+                String::new(),
+                "direct-key-first-use-nocancel-hasclose",
+                "Unknown device key",
+            ),
+            (
+                crate::encode64(other.0),
+                "direct-key-changed-nocancel-hasclose",
+                "Device key changed",
+            ),
+        ] {
+            let ui = session(DIRECT_PEER, &stored);
+            let (tx, mut rx) = unbounded_channel();
+            let question = confirm_direct_key(&ui, &mut rx, &mut conn, Some(&pk.0));
+            let goes_on = answered(&ui, tx, Data::TrustDirectKey(false), question).await;
+            assert!(!goes_on, "{msgtype}");
+            let boxes = ui.boxes.lock().unwrap();
+            assert_eq!(boxes.len(), 1, "{msgtype}");
+            assert_eq!(boxes[0][..2], [msgtype, title]);
+            let fingerprint = crate::common::pk_to_fingerprint(pk.0.to_vec());
+            assert!(boxes[0][2].contains(&fingerprint), "{msgtype}");
+            let kept = ui.lc.read().unwrap().get_option(OPTION_DIRECT_ACCESS_PK);
+            assert!(kept == stored, "{msgtype}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_only_a_yes_to_this_question_trusts_a_key() {
+        let (pk, _) = sign::gen_keypair();
+        let (mut conn, _stream) = loopback().await;
+        for (case, earlier, answer, trusted) in [
+            ("yes", None, Data::TrustDirectKey(true), true),
+            ("closed", None, Data::Close, false),
+            (
+                "yes to an earlier question",
+                Some(Data::TrustDirectKey(true)),
+                Data::TrustDirectKey(false),
+                false,
+            ),
+        ] {
+            let ui = session(DIRECT_PEER, "");
+            let (tx, mut rx) = unbounded_channel();
+            if let Some(data) = earlier {
+                tx.send(data).ok();
+            }
+            let question =
+                ask_direct_key(&ui, &mut rx, &mut conn, DirectKeyPin::FirstUse, &pk.0);
+            assert_eq!(answered(&ui, tx, answer, question).await, trusted, "{case}");
+            assert_eq!(ui.boxes.lock().unwrap().len(), 1, "{case}");
+        }
+    }
+
+    // The clock is paused, so the time the user takes passes at once.
+    #[tokio::test(start_paused = true)]
+    async fn test_the_connection_is_not_silent_while_the_user_compares() {
+        const COMPARING: Duration = Duration::from_secs(150);
+        let (pk, _) = sign::gen_keypair();
+        let (mut conn, mut stream) = loopback().await;
+        let ui = session(DIRECT_PEER, "");
+        let (tx, mut rx) = unbounded_channel();
+        let user = async {
+            tokio::time::sleep(COMPARING).await;
+            tx.send(Data::TrustDirectKey(true)).ok();
+        };
+        let question = ask_direct_key(&ui, &mut rx, &mut conn, DirectKeyPin::FirstUse, &pk.0);
+        let (trusted, _) = tokio::join!(question, user);
+        assert!(trusted);
+        drop(conn);
+        let mut messages = 0;
+        while let Some(Ok(_)) = stream.next().await {
+            messages += 1;
+        }
+        assert!(SEC30 * messages > COMPARING, "{messages} messages");
     }
 }

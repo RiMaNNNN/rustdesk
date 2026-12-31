@@ -1427,6 +1427,55 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(data);
     }
 
+    /// Pass on the user's answer about the unknown or changed key of a direct IP peer.
+    ///
+    /// # Arguments
+    ///
+    /// * `trusted` - Whether the user trusts the key. The session is closed otherwise.
+    pub fn trust_direct_key(&self, trusted: bool) {
+        self.send(Data::TrustDirectKey(trusted));
+    }
+
+    /// Ask the peer for the list of its open windows, for the view of one of them, or for the end
+    /// of that view.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - `window-list`, `window-focus` or `window-release`. Any other key sends nothing.
+    /// * `value` - `{id},{fit_width},{fit_height}` for `window-focus`, the fields of `WindowFocus`:
+    ///   a value that does not parse as these three numbers sends nothing. Ignored for the other
+    ///   keys.
+    pub fn request_window_view(&self, key: &str, value: &str) {
+        let mut request = WindowRequest::new();
+        match key {
+            "window-list" => request.set_list(true),
+            "window-focus" => {
+                let fields: Vec<&str> = value.split(',').collect();
+                let [id, fit_width, fit_height] = fields[..] else {
+                    return;
+                };
+                let (Ok(id), Ok(fit_width), Ok(fit_height)) =
+                    (id.parse(), fit_width.parse(), fit_height.parse())
+                else {
+                    return;
+                };
+                request.set_focus(WindowFocus {
+                    id,
+                    fit_width,
+                    fit_height,
+                    ..Default::default()
+                });
+            }
+            "window-release" => request.set_release(true),
+            _ => return,
+        }
+        let mut misc = Misc::new();
+        misc.set_window_request(request);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(Data::Message(msg));
+    }
+
     fn try_auto_start_job_str(is_reconnected: bool, job_str: &str) -> Option<String> {
         if is_reconnected {
             let job_str = job_str.trim();
@@ -1756,6 +1805,18 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn printer_request(&self, id: i32, path: String);
     fn handle_screenshot_resp(&self, sid: String, msg: String);
     fn handle_terminal_response(&self, response: TerminalResponse);
+    /// Show the peer's open windows, the answer to `window-list`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_list` - The windows, front to back.
+    fn set_window_list(&self, _list: &WindowList) {}
+    /// Move the view of a window, the answer to `window-focus`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_rect` - Where the window is now, or the end of its view.
+    fn set_window_rect(&self, _rect: &WindowRect) {}
 }
 
 impl<T: InvokeUiSession> Deref for Session<T> {
@@ -2087,4 +2148,54 @@ async fn start_one_port_forward<T: InvokeUiSession>(
 async fn send_note(url: String, id: String, sid: u64, note: String) {
     let body = serde_json::json!({ "id": id, "session_id": sid, "note": note });
     allow_err!(crate::post_request(url, body.to_string(), "").await);
+}
+
+#[cfg(test)]
+#[cfg(feature = "flutter")]
+mod window_view_tests {
+    use super::*;
+    use base::message_proto::window_request::Union;
+
+    fn requested(key: &str, value: &str) -> Option<Union> {
+        let session = Session::<crate::flutter::FlutterHandler>::default();
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
+        *session.sender.write().unwrap() = Some(sender);
+        session.request_window_view(key, value);
+        match receiver.try_recv() {
+            Ok(Data::Message(msg)) => msg.misc().window_request().union.clone(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn each_key_of_the_window_view_sends_its_request() {
+        let focus = |id, fit_width, fit_height| {
+            Some(Union::Focus(WindowFocus {
+                id,
+                fit_width,
+                fit_height,
+                ..Default::default()
+            }))
+        };
+        assert_eq!(requested("window-list", ""), Some(Union::List(true)));
+        assert_eq!(requested("window-release", ""), Some(Union::Release(true)));
+        assert_eq!(requested("window-focus", "7,0,0"), focus(7, 0, 0));
+        assert_eq!(
+            requested("window-focus", "18446744073709551615,576,1024"),
+            focus(u64::MAX, 576, 1024)
+        );
+    }
+
+    #[test]
+    fn any_other_key_and_a_malformed_focus_send_nothing() {
+        for (key, value) in [
+            ("some-other-key", "Y"),
+            ("window-focus", ""),
+            ("window-focus", "7"),
+            ("window-focus", "7,576,1024,1"),
+            ("window-focus", "7,wide,1024"),
+        ] {
+            assert_eq!(requested(key, value), None, "{key} {value}");
+        }
+    }
 }

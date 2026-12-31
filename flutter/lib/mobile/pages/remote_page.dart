@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
+import 'package:flutter_hbb/common/window_view.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
@@ -182,6 +183,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    // A split screen changes the size of the view, and not always the orientation.
+    if (gFFI.windowView.window != null) {
+      gFFI.canvasModel.mobileFocusCanvasCursor();
     }
   }
 
@@ -559,7 +568,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         mainAxisSize: MainAxisSize.max,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: <Widget>[
-          Row(
+          // The buttons get smaller where a narrow phone has no room for all of them.
+          Flexible(
+              child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Row(
               children: <Widget>[
                     IconButton(
                       color: Colors.white,
@@ -575,7 +589,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         setState(() => _showEdit = false);
                         showOptions(context, widget.id, gFFI.dialogManager);
                       },
-                    )
+                    ),
+                    if (ffiModel.offersWindows)
+                      IconButton(
+                        color: Colors.white,
+                        icon: Icon(Icons.web_asset),
+                        onPressed: () {
+                          setState(() => _showEdit = false);
+                          showWindowViewSheet(
+                              context, gFFI.windowView, translate,
+                              mayChoose:
+                                  ffiModel.keyboard && !ffiModel.viewOnly);
+                        },
+                      ),
                   ] +
                   (isWebDesktop || ffiModel.viewOnly || !ffiModel.keyboard
                       ? []
@@ -634,7 +660,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         showActions(widget.id);
                       },
                     ),
-                  ]),
+                  ]))),
           Obx(() => IconButton(
                 color: Colors.white,
                 icon: Icon(Icons.expand_more),
@@ -1156,7 +1182,11 @@ class ImagePaint extends StatelessWidget {
     final adjust = c.getAdjustY();
     return CustomPaint(
       painter: ImagePainter(
-          image: m.image, x: c.x / s, y: (c.y + adjust) / s, scale: s),
+          image: m.image,
+          x: c.x / s,
+          y: (c.y + adjust) / s,
+          scale: s,
+          clip: ffiModel.windowRect),
     );
   }
 }
@@ -1239,6 +1269,8 @@ void showOptions(
       children.add(InkWell(
           onTap: () {
             if (i == cur) return;
+            // A window that is followed would bring its own display back.
+            if (gFFI.windowView.window != null) gFFI.windowView.release();
             openMonitorInTheSameTab(i, gFFI, pi);
             gFFI.dialogManager.dismissAll();
           },

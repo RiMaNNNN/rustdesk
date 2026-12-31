@@ -643,6 +643,35 @@ impl FlutterHandler {
         serde_json::ser::to_string(&msg_vec).unwrap_or("".to_owned())
     }
 
+    // A window's id goes as text: a 64-bit number does not fit every JSON reader.
+    fn window_list_event(list: &WindowList) -> [(&'static str, serde_json::Value); 1] {
+        let windows: Vec<serde_json::Value> = list
+            .windows
+            .iter()
+            .map(|w| {
+                json!({
+                    "id": w.id.to_string(),
+                    "title": w.title,
+                    "app": w.app,
+                    "minimized": w.minimized,
+                })
+            })
+            .collect();
+        [("windows", json!(windows))]
+    }
+
+    fn window_rect_event(rect: &WindowRect) -> [(&'static str, serde_json::Value); 7] {
+        [
+            ("id", json!(rect.id.to_string())),
+            ("display", json!(rect.display)),
+            ("x", json!(rect.x)),
+            ("y", json!(rect.y)),
+            ("width", json!(rect.width)),
+            ("height", json!(rect.height)),
+            ("closed", json!(rect.closed)),
+        ]
+    }
+
     pub fn update_use_texture_render(&self) {
         self.use_texture_render
             .store(crate::ui_interface::use_texture_render(), Ordering::Relaxed);
@@ -1169,6 +1198,14 @@ impl InvokeUiSession for FlutterHandler {
                 log::warn!("Unhandled terminal response type");
             }
         }
+    }
+
+    fn set_window_list(&self, list: &WindowList) {
+        self.push_event("window_list", &Self::window_list_event(list), &[]);
+    }
+
+    fn set_window_rect(&self, rect: &WindowRect) {
+        self.push_event("window_rect", &Self::window_rect_event(rect), &[]);
     }
 }
 
@@ -2388,6 +2425,68 @@ pub(super) mod async_tasks {
         let _res = super::push_global_event(
             super::APP_TYPE_MAIN,
             serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
+        );
+    }
+}
+
+#[cfg(test)]
+mod window_view_tests {
+    use super::*;
+
+    // Above 2^53, where a reader that holds a JSON number as a double is off by one.
+    const ID: u64 = 9_007_199_254_740_993;
+
+    #[test]
+    fn the_windows_go_to_the_ui_front_to_back() {
+        let window = |id, title: &str, app: &str, minimized| WindowInfo {
+            id,
+            title: title.to_owned(),
+            app: app.to_owned(),
+            minimized,
+            ..Default::default()
+        };
+        let list = WindowList {
+            windows: vec![
+                window(ID, "Notes", "notepad", false),
+                window(7, "", "mspaint", true),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            HashMap::from(FlutterHandler::window_list_event(&list)),
+            HashMap::from([(
+                "windows",
+                json!([
+                    {"id": "9007199254740993", "title": "Notes", "app": "notepad", "minimized": false},
+                    {"id": "7", "title": "", "app": "mspaint", "minimized": true},
+                ])
+            )])
+        );
+    }
+
+    #[test]
+    fn a_rectangle_goes_to_the_ui_with_every_field() {
+        let rect = WindowRect {
+            id: ID,
+            display: 1,
+            x: -8,
+            y: -1080,
+            width: 616,
+            height: 1024,
+            closed: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            HashMap::from(FlutterHandler::window_rect_event(&rect)),
+            HashMap::from([
+                ("id", json!("9007199254740993")),
+                ("display", json!(1)),
+                ("x", json!(-8)),
+                ("y", json!(-1080)),
+                ("width", json!(616)),
+                ("height", json!(1024)),
+                ("closed", json!(true)),
+            ])
         );
     }
 }

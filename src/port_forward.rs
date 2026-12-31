@@ -174,7 +174,7 @@ async fn connect_and_login(
     } else {
         ConnType::PORT_FORWARD
     };
-    let ((mut stream, direct, _pk, _kcp, _stream_type), (feedback, rendezvous_server)) =
+    let ((mut stream, direct, pk, _kcp, _stream_type), (feedback, rendezvous_server)) =
         Client::start(id, key, token, conn_type, interface.clone()).await?;
     interface.update_direct(Some(direct));
     if !stream.is_secured() && !crate::common::is_direct_ip_access(id) {
@@ -182,6 +182,10 @@ async fn connect_and_login(
             *close_port_forward = true;
             return Ok(None);
         }
+    }
+    if !confirm_direct_key(&interface, ui_receiver, &mut stream, pk.as_deref()).await {
+        *close_port_forward = true;
+        return Ok(None);
     }
     let mut buffer = Vec::new();
     let mut received = false;
@@ -415,7 +419,7 @@ async fn connect_and_login_mux(
     } else {
         ConnType::PORT_FORWARD
     };
-    let ((mut stream, direct, _pk, _kcp, _stream_type), (feedback, rendezvous_server)) =
+    let ((mut stream, direct, pk, _kcp, _stream_type), (feedback, rendezvous_server)) =
         Client::start(id, key, token, conn_type, interface.clone()).await?;
     interface.update_direct(Some(direct));
     if !stream.is_secured() && !crate::common::is_direct_ip_access(id) {
@@ -423,6 +427,10 @@ async fn connect_and_login_mux(
             *close_port_forward = true;
             return Ok(None);
         }
+    }
+    if !confirm_direct_key(&interface, ui_receiver, &mut stream, pk.as_deref()).await {
+        *close_port_forward = true;
+        return Ok(None);
     }
     let mut buffer = Vec::new();
     let mut local_eof = false;
@@ -798,6 +806,45 @@ mod login_tests {
             assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, true, &mut a).await);
             assert!(login_at(&mut a_peer).await.port_forward().multiplex);
         });
+    }
+
+    // The device behind an untrusted key gets no login to learn the password from.
+    #[tokio::test]
+    async fn an_untrusted_key_ends_a_mapping_before_its_login() {
+        use crate::client::direct_key_tests::{
+            answered, listening_device, session, unencrypted_sessions_allowed,
+        };
+        if unencrypted_sessions_allowed() {
+            return;
+        }
+        for mux in [false, true] {
+            let (peer, _pk, received) = listening_device().await;
+            let (local, _app) = {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let app = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+                (l.accept().await.unwrap().0, app)
+            };
+            let mut local = Framed::new(local, BytesCodec::new());
+            let ui = session(&peer, "");
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut close = false;
+            let login = async {
+                let (ui, app, end) = (ui.clone(), &mut local, &mut close);
+                if mux {
+                    connect_and_login_mux(&peer, "pw", &mut rx, ui, app, "", "", false, end, "", 0)
+                        .await
+                        .map(|login| login.is_some())
+                } else {
+                    connect_and_login(&peer, "pw", &mut rx, ui, app, "", "", false, end, "", 0)
+                        .await
+                        .map(|login| login.is_some())
+                }
+            };
+            let logged_in = answered(&ui, tx, Data::TrustDirectKey(false), login).await;
+            assert!(!logged_in.unwrap(), "mux: {mux}");
+            assert!(close, "mux: {mux}");
+            assert!(received.await.unwrap().is_empty(), "mux: {mux}");
+        }
     }
 }
 
