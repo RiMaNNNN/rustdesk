@@ -6,6 +6,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -46,17 +47,21 @@ typedef _Prompt = ({int number, WindowsPrompt kind});
 /// Types the PIN of Windows Hello of the PC of a session after the finger of the user.
 ///
 /// The phone asks for the finger by itself, once for each prompt that the PC reports, or
-/// when the user wants it. It types only after the PC has told, on a request that was
-/// sent after the finger, that the prompt is still there. A finger that is meant to store
-/// a PIN types none: the phone does one of the two at a time. The PIN lives only in the
-/// call that types it or stores it.
+/// when the user wants it. It types only right after the PC has told, on a request that
+/// was sent after the finger, that the prompt is still there. The lock screen first gets a
+/// click that wakes it, and the PC is asked once more when it is awake. A finger that is
+/// meant to store a PIN types none: the phone does one of the two at a time. The PIN lives
+/// only in the call that types it or stores it.
 class PinByFingerprint {
   /// Creates the state from what it needs of its session and of the phone.
   ///
   /// [pcId] and [pcName] give the id and the name of the PC, and [mayType] whether the
   /// session may use its keyboard. [send] sends a request to the PC, as the key and the
   /// value of `sessionSetCommon`. [typeText] types a text there, [pressEnter] presses
-  /// Enter, and [signIn] wakes the lock screen, types the PIN and presses Enter.
+  /// Enter, and [sendMouse] sends an event of the mouse, as the text that
+  /// `sessionSendMouse` takes. The future of a text or of an event ends when it is on its
+  /// way: what has to come after it waits for that. [isMouseSwapped] tells whether the
+  /// session swaps the left and the right button of the events that it sends.
   ///
   /// [callPhone] calls a method of the Android side of the app. [getOption] and
   /// [setOption] read and store an option of this phone; an option that is not set reads
@@ -67,9 +72,10 @@ class PinByFingerprint {
     required String Function() pcName,
     required bool Function() mayType,
     required void Function(String key, String value) send,
-    required void Function(String text) typeText,
+    required Future<void> Function(String text) typeText,
     required VoidCallback pressEnter,
-    required void Function(String pin) signIn,
+    required Future<void> Function(String msg) sendMouse,
+    required bool Function() isMouseSwapped,
     required Future<Object?> Function(String method, [dynamic arguments])
         callPhone,
     required String Function(String key) getOption,
@@ -82,7 +88,8 @@ class PinByFingerprint {
         _send = send,
         _typeText = typeText,
         _pressEnter = pressEnter,
-        _signIn = signIn,
+        _sendMouse = sendMouse,
+        _isMouseSwapped = isMouseSwapped,
         _callPhone = callPhone,
         _getOption = getOption,
         _setOption = setOption,
@@ -93,9 +100,10 @@ class PinByFingerprint {
   final String Function() _pcName;
   final bool Function() _mayType;
   final void Function(String key, String value) _send;
-  final void Function(String text) _typeText;
+  final Future<void> Function(String text) _typeText;
   final VoidCallback _pressEnter;
-  final void Function(String pin) _signIn;
+  final Future<void> Function(String msg) _sendMouse;
+  final bool Function() _isMouseSwapped;
   final Future<Object?> Function(String method, [dynamic arguments]) _callPhone;
   final String Function(String key) _getOption;
   final void Function(String key, String value) _setOption;
@@ -108,10 +116,22 @@ class PinByFingerprint {
   /// leaves the user without a word for as long.
   static const _answerLimit = Duration(seconds: 6);
 
-  /// The pause between the PIN and Enter. Sensible: 600 to 1500 milliseconds. Windows can
-  /// take a PIN of digits at its last digit, and Enter would then go to the window behind
-  /// the box. The PC looks every 300 milliseconds: the pause has to be longer than that
-  /// and the delay of the line together, so that the end of the box is known before Enter.
+  /// The pause between two steps of the mouse that wake the lock screen. Sensible: 20 to
+  /// 100 milliseconds, so that the PC has taken one step before the next one comes. A
+  /// longer pause delays the sign-in three times over.
+  static const _mousePause = Duration(milliseconds: 50);
+
+  /// The pause between the click that wakes the lock screen and the last look before the
+  /// PIN. Sensible: 1000 to 2500 milliseconds. Windows needs that time to slide the
+  /// picture of the lock screen away and to show the field: a shorter pause loses the
+  /// first digits, a longer one delays the sign-in.
+  static const _wakePause = Duration(milliseconds: 1200);
+
+  /// The pause between the PIN and Enter in the box "Windows Security". Sensible: 600 to
+  /// 1500 milliseconds. Windows can take a PIN of digits at its last digit, and Enter would
+  /// then go to the window behind the box. The PC looks every 300 milliseconds: the pause
+  /// has to be longer than that and the delay of the line together, so that the end of the
+  /// box is known before Enter.
   static const _enterPause = Duration(milliseconds: 800);
 
   // What the PC reported last.
@@ -268,16 +288,43 @@ class PinByFingerprint {
       return vaultMessage(e.code);
     }
 
-    final hindrance = await _findHindrance(prompt);
+    var hindrance = await _findHindrance(prompt);
     if (hindrance != null) return hindrance;
     if (prompt.kind == WindowsPrompt.signIn) {
-      _signIn(pin);
+      await _wake();
+      await Future.delayed(_wakePause);
+      // Someone at the PC can have unlocked it in the meantime.
+      hindrance = await _findHindrance(prompt);
+      if (hindrance != null) return hindrance;
+      // Enter follows at once: Windows can take a PIN of digits at its last digit, and a
+      // late Enter would go to the desktop, which comes about a second after that.
+      await _typeText(pin);
+      _pressEnter();
       return null;
     }
     _typeText(pin);
     await Future.delayed(_enterPause);
     if (_prompt == prompt && _pinReady) _pressEnter();
     return null;
+  }
+
+  /// Wakes the lock screen with a left click in the corner of the screen, step by step as
+  /// the app does before it types a password of the system (`activate_os` in
+  /// `src/client.rs`).
+  Future<void> _wake() async {
+    // What the session swaps on the way has to arrive as the left button.
+    final button = _isMouseSwapped() ? 'right' : 'left';
+    final down = jsonEncode({'type': 'down', 'buttons': button});
+    final up = jsonEncode({'type': 'up', 'buttons': button});
+    // The button may still be held down from before.
+    await _sendMouse(up);
+    for (final place in ['0', '3']) {
+      await Future.delayed(_mousePause);
+      await _sendMouse(jsonEncode({'x': place, 'y': place}));
+    }
+    await Future.delayed(_mousePause);
+    await _sendMouse(down);
+    await _sendMouse(up);
   }
 
   /// Has the PC bring its box to the field for the PIN and report how it stands then.

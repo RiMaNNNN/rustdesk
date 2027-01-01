@@ -3909,9 +3909,10 @@ impl Connection {
                         }
                         _ => {}
                     },
-                    // What a controller sends belongs to its voice call and is played whatever
-                    // `disable_audio` says: that is its choice not to hear this device.
-                    Some(misc::Union::AudioFormat(format)) => {
+                    // What a controller sends belongs to its voice call: it is played only during
+                    // that call, and then whatever `disable_audio` says, which is the choice of
+                    // the controller not to hear this device.
+                    Some(misc::Union::AudioFormat(format)) if self.voice_calling => {
                         // Drop the audio sender previously.
                         drop(std::mem::replace(&mut self.audio_sender, None));
                         self.audio_sender = Some(start_audio_thread_on(|| {
@@ -3920,6 +3921,9 @@ impl Connection {
                         self.audio_sender
                             .as_ref()
                             .map(|a| allow_err!(a.send(MediaData::AudioFormat(format))));
+                    }
+                    Some(misc::Union::AudioFormat(_)) => {
+                        log::warn!("Dropped an audio format that came without a voice call.");
                     }
                     #[cfg(feature = "flutter")]
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4022,7 +4026,9 @@ impl Connection {
                     }
                     _ => {}
                 },
-                Some(message::Union::AudioFrame(frame)) => {
+                // Without a voice call a frame is dropped, and without a word in the log: frames
+                // come many times a second.
+                Some(message::Union::AudioFrame(frame)) if self.voice_calling => {
                     if let Some(sender) = &self.audio_sender {
                         allow_err!(sender.send(MediaData::AudioFrame(Box::new(frame))));
                     } else {
@@ -4852,6 +4858,8 @@ impl Connection {
                 self.send_to_cm(Data::StartVoiceCall);
             } else {
                 self.send_to_cm(Data::CloseVoiceCall("".to_owned()));
+                // A controller can ask again during its call, and a refusal ends that call too.
+                self.audio_sender = None;
             }
             self.send(msg).await;
             self.voice_calling = accepted;
@@ -4874,6 +4882,8 @@ impl Connection {
         // Notify the connection manager that the voice call has been closed.
         self.send_to_cm(Data::CloseVoiceCall("".to_owned()));
         self.voice_calling = false;
+        // The playback ends with the call.
+        self.audio_sender = None;
         if self.is_authed_view_camera_conn() {
             if let Some(s) = self.server.upgrade() {
                 s.write()

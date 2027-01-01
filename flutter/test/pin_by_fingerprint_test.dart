@@ -20,6 +20,9 @@ class _Phone {
   final options = <String, String>{};
   bool mayType = true;
 
+  /// Whether the session swaps the left and the right button of the mouse.
+  bool isMouseSwapped = false;
+
   /// Whether a finger can be asked for, null when the phone cannot say.
   bool? hasSensor = true;
 
@@ -35,14 +38,30 @@ class _Phone {
       pcName: () => 'Office',
       mayType: () => mayType,
       send: (key, value) => log.add('request $key$value'),
-      typeText: (text) => log.add('text $text'),
+      typeText: (text) => _send('text $text'),
       pressEnter: () => log.add('enter'),
-      signIn: (pin) => log.add('sign in $pin'),
+      sendMouse: (msg) => _send('mouse $msg'),
+      isMouseSwapped: () => isMouseSwapped,
       callPhone: _vault,
       getOption: (key) => options[key] ?? '',
       setOption: (key, value) => options[key] = value,
       showMessage: log.add,
       translate: (text) => text);
+
+  /// How long it takes to send something, null for no time at all.
+  Duration? sendTime;
+  bool _isSending = false;
+
+  /// Sends [what] to the PC. The app carries such calls out side by side, so it is
+  /// on its way only at the end of the call, and the next one has to wait for that.
+  Future<void> _send(String what) async {
+    if (_isSending) log.add('too soon');
+    _isSending = true;
+    final time = sendTime;
+    await (time == null ? null : Future.delayed(time));
+    log.add(what);
+    _isSending = false;
+  }
 
   Future<Object?> _vault(String method, [dynamic arguments]) async {
     if (fault != null) throw fault!;
@@ -90,6 +109,16 @@ const _keyInvalid =
     'deleted. Please store the PIN again.';
 const _notNow = 'The fingerprint cannot be used now. Please try again later.';
 const _busy = 'The phone is busy with a prompt of the PC. Try again.';
+
+/// What wakes the sign-in screen: the left button up, the pointer to the corner
+/// and a little beside it, then a left click.
+const _wake = [
+  'mouse {"type":"up","buttons":"left"}',
+  'mouse {"x":"0","y":"0"}',
+  'mouse {"x":"3","y":"3"}',
+  'mouse {"type":"down","buttons":"left"}',
+  'mouse {"type":"up","buttons":"left"}',
+];
 
 const _justInTime = Duration(milliseconds: 5900);
 const _tooLate = Duration(milliseconds: 200);
@@ -192,8 +221,11 @@ void main() {
         await tester.pump();
         expect(news(), ['finger']);
         end();
-        await tester.pump();
-        phone.report('sign_in', answer: true);
+        // After a finger the phone looks twice, with the wake in between.
+        for (var look = 0; look < 2; look++) {
+          await tester.pump(const Duration(seconds: 2));
+          phone.report('sign_in', answer: true);
+        }
         await tester.pump();
         news();
 
@@ -315,12 +347,135 @@ void main() {
       expect(news(), ['enter']);
     });
 
-    testWidgets('the sign-in screen gets the PIN as an OS password',
-        (tester) async {
+    /// The PC shows its sign-in screen at the look after the finger. The phone
+    /// wakes the screen, and looks again after a pause.
+    Future<void> wakeScreen(WidgetTester tester) async {
+      phone.report('sign_in', answer: true);
+      await tester.pump(const Duration(milliseconds: 1400));
+      expect(news(), [..._wake, _request]);
+    }
+
+    testWidgets(
+        'the sign-in screen wakes up first, and gets the PIN and Enter at once '
+        'after another look', (tester) async {
       await giveFinger(tester, 'sign_in');
       phone.report('sign_in', answer: true);
+      await tester.pump();
+      expect(news(), [_wake[0]]);
+      for (final events in [
+        [_wake[1]],
+        [_wake[2]],
+        [_wake[3], _wake[4]],
+      ]) {
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(news(), isEmpty);
+        await tester.pump(const Duration(milliseconds: 10));
+        expect(news(), events);
+      }
+
+      // The pause begins with the click.
+      await tester.pump(const Duration(milliseconds: 1100));
+      expect(news(), isEmpty);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(news(), [_request]);
+
+      // A report that is no answer may be older than the request.
+      phone.report('sign_in');
       await tester.pump(const Duration(seconds: 2));
-      expect(news(), ['sign in 4711']);
+      expect(news(), isEmpty);
+      phone.report('sign_in', answer: true);
+      await tester.pump();
+      expect(news(), ['text 4711', 'enter']);
+    });
+
+    testWidgets(
+        'each event that wakes it waits for the one before, and the pause for '
+        'the last one', (tester) async {
+      phone.sendTime = const Duration(milliseconds: 200);
+      await giveFinger(tester, 'sign_in');
+      phone.report('sign_in', answer: true);
+      await tester.pump(const Duration(milliseconds: 1200));
+      expect(news(), _wake);
+
+      // The last one has ended 50 milliseconds ago.
+      await tester.pump(const Duration(milliseconds: 1100));
+      expect(news(), isEmpty);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(news(), [_request]);
+      phone.report('none', answer: true);
+      await tester.pump(const Duration(seconds: 2));
+      expect(news(), [_gone]);
+    });
+
+    testWidgets('a session that swaps the buttons wakes it with a left click too',
+        (tester) async {
+      phone.isMouseSwapped = true;
+      await giveFinger(tester, 'sign_in');
+      phone.report('sign_in', answer: true);
+      await tester.pump(const Duration(milliseconds: 200));
+      // The session turns these into the left button on the way.
+      expect(news(), [for (final e in _wake) e.replaceFirst('left', 'right')]);
+      phone.report('none');
+      await tester.pump(const Duration(seconds: 2));
+      expect(news(), [_gone]);
+    });
+
+    testWidgets('a sign-in screen that has gone is not woken', (tester) async {
+      // It has gone while the phone asked for the finger.
+      phone.report('sign_in');
+      await tester.pump();
+      phone.report('none');
+      phone.finger.complete();
+      await tester.pump(const Duration(seconds: 2));
+      expect(news(), ['finger', _gone]);
+
+      // It has gone at the look after the finger.
+      await giveFinger(tester, 'sign_in');
+      phone.report('none', answer: true);
+      await tester.pump(const Duration(seconds: 2));
+      expect(news(), [_gone]);
+    });
+
+    testWidgets('the box gets the PIN and Enter, and nothing of the mouse',
+        (tester) async {
+      await giveFinger(tester, 'security', ready: true);
+      phone.report('security', ready: true, answer: true);
+      await tester.pump(const Duration(seconds: 2));
+      expect(news(), ['text 4711', 'enter']);
+    });
+
+    for (final (what, change, messages)
+        in <(String, void Function(_Phone), List<String>)>[
+      ('goes', (phone) => phone.report('none'), [_gone]),
+      (
+        'gives way to another one',
+        (phone) => phone
+          ..report('none')
+          ..report('sign_in'),
+        // The other one has its own question.
+        [_gone, 'finger']
+      ),
+    ]) {
+      testWidgets(
+          'nothing is typed when the sign-in screen $what while it wakes up',
+          (tester) async {
+        await giveFinger(tester, 'sign_in');
+        phone.report('sign_in', answer: true);
+        await tester.pump(const Duration(milliseconds: 1100));
+        expect(news(), _wake);
+        change(phone);
+        await tester.pump(const Duration(seconds: 2));
+        expect(news(), messages);
+      });
+    }
+
+    testWidgets('nothing is typed when the sign-in screen has gone at that look',
+        (tester) async {
+      await giveFinger(tester, 'sign_in');
+      await wakeScreen(tester);
+      phone.report('none', answer: true);
+      await tester.pump(const Duration(seconds: 2));
+      expect(news(), [_gone]);
     });
 
     for (final (what, change) in <(String, void Function(_Phone))>[
@@ -398,6 +553,18 @@ void main() {
       expect(news(), isEmpty);
     });
 
+    testWidgets('nothing is typed without an answer after the wake',
+        (tester) async {
+      await giveFinger(tester, 'sign_in');
+      await wakeScreen(tester);
+      await tester.pump(const Duration(seconds: 7));
+      expect(news(), [_noAnswer]);
+
+      phone.report('sign_in', answer: true);
+      await tester.pump(const Duration(seconds: 2));
+      expect(news(), isEmpty);
+    });
+
     testWidgets('a late answer does not count for the next request',
         (tester) async {
       await giveFinger(tester, 'security', ready: true);
@@ -430,9 +597,10 @@ void main() {
       phone.finger.complete();
       await tester.pump(const Duration(seconds: 7));
       expect(news(), ['finger', _request]);
+      await wakeScreen(tester);
       phone.report('sign_in', answer: true);
       await tester.pump();
-      expect(news(), ['sign in 4711']);
+      expect(news(), ['text 4711', 'enter']);
     });
 
     testWidgets('a finger that did not come ends it, with a word why',
@@ -465,6 +633,14 @@ void main() {
       phone.pin.clear();
       await tester.pump();
       expect(news(), [_gone]);
+
+      // While the sign-in screen wakes up.
+      await giveFinger(tester, 'sign_in');
+      phone.report('sign_in', answer: true);
+      await tester.pump();
+      phone.pin.clear();
+      await tester.pump(const Duration(seconds: 2));
+      expect(news(), [..._wake, _gone]);
 
       // Before Enter.
       await giveFinger(tester, 'security', ready: true);

@@ -4245,8 +4245,10 @@ class FFI {
         typeText: (text) =>
             bind.sessionInputString(sessionId: sessionId, value: text),
         pressEnter: () => inputModel.inputKey('VK_ENTER'),
-        signIn: (pin) =>
-            bind.sessionInputOsPassword(sessionId: sessionId, value: pin),
+        sendMouse: (msg) =>
+            bind.sessionSendMouse(sessionId: sessionId, msg: msg),
+        isMouseSwapped: () => bind.sessionGetToggleOptionSync(
+            sessionId: sessionId, arg: kOptionSwapLeftRightMouse),
         callPhone: invokeMethodWithResult<Object>,
         getOption: (key) => bind.mainGetLocalOption(key: key),
         setOption: (key, value) =>
