@@ -4857,8 +4857,12 @@ impl Connection {
                 }
                 self.send_to_cm(Data::StartVoiceCall);
             } else {
+                // A controller can ask again during its call, and a refusal ends that call too:
+                // the audio input goes back to what it was, and the playback ends.
+                if self.voice_calling {
+                    crate::audio_service::set_voice_call_input_device(None, true);
+                }
                 self.send_to_cm(Data::CloseVoiceCall("".to_owned()));
-                // A controller can ask again during its call, and a refusal ends that call too.
                 self.audio_sender = None;
             }
             self.send(msg).await;
