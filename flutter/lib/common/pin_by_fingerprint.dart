@@ -49,9 +49,11 @@ typedef _Prompt = ({int number, WindowsPrompt kind});
 /// The phone asks for the finger by itself, once for each prompt that the PC reports, or
 /// when the user wants it. It types only right after the PC has told, on a request that
 /// was sent after the finger, that the prompt is still there. The lock screen first gets a
-/// click that wakes it, and the PC is asked once more when it is awake. A finger that is
-/// meant to store a PIN types none: the phone does one of the two at a time. The PIN lives
-/// only in the call that types it or stores it.
+/// click that wakes it, and the PC is asked once more when it is awake. In the box
+/// "Windows Security" the PC is asked once more between the PIN and Enter: a box that has
+/// taken the PIN at its last digit gets no Enter. A finger that is meant to store a PIN
+/// types none: the phone does one of the two at a time. The PIN lives only in the call
+/// that types it or stores it.
 class PinByFingerprint {
   /// Creates the state from what it needs of its session and of the phone.
   ///
@@ -127,11 +129,11 @@ class PinByFingerprint {
   /// first digits, a longer one delays the sign-in.
   static const _wakePause = Duration(milliseconds: 1200);
 
-  /// The pause between the PIN and Enter in the box "Windows Security". Sensible: 600 to
-  /// 1500 milliseconds. Windows can take a PIN of digits at its last digit, and Enter would
-  /// then go to the window behind the box. The PC looks every 300 milliseconds: the pause
-  /// has to be longer than that and the delay of the line together, so that the end of the
-  /// box is known before Enter.
+  /// The pause between the PIN and the last look at the box "Windows Security", which
+  /// decides on Enter. Sensible: 600 to 2000 milliseconds. Windows can take a PIN of digits
+  /// at its last digit, and the pause is the time it needs then to check the PIN and to
+  /// close the box. After a shorter one the PC can find the box still open, and Enter would
+  /// go to the window behind it. A longer one delays Enter for a PIN that waits for it.
   static const _enterPause = Duration(milliseconds: 800);
 
   // What the PC reported last.
@@ -302,9 +304,12 @@ class PinByFingerprint {
       _pressEnter();
       return null;
     }
-    _typeText(pin);
+    await _typeText(pin);
     await Future.delayed(_enterPause);
-    if (_prompt == prompt && _pinReady) _pressEnter();
+    // A box that is gone now has most likely taken the PIN by itself, so nothing is told.
+    // One without its field is left alone: the request would have the PC open the field
+    // again, while Windows may still be checking the PIN.
+    if (_pinReady && await _findHindrance(prompt) == null) _pressEnter();
     return null;
   }
 

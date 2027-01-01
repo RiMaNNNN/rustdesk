@@ -134,6 +134,14 @@ void main() {
     return news;
   }
 
+  /// The box has its field at the look after the finger. It gets the PIN, and the
+  /// phone asks the PC again after a pause.
+  Future<void> typeIntoBox(WidgetTester tester) async {
+    phone.report('security', ready: true, answer: true);
+    await tester.pump(const Duration(seconds: 1));
+    expect(news(), ['text 4711', _request]);
+  }
+
   test('a PIN reaches the sign-in screen, and the box only with its field', () {
     expect(takesPin(WindowsPrompt.none, false), isFalse);
     expect(takesPin(WindowsPrompt.signIn, false), isTrue);
@@ -332,7 +340,7 @@ void main() {
       expect(news(), ['finger', _request]);
     }
 
-    testWidgets('the box gets the PIN, and Enter after a pause',
+    testWidgets('the box gets the PIN, and Enter after a pause and another look',
         (tester) async {
       await giveFinger(tester, 'security', ready: true);
 
@@ -344,8 +352,68 @@ void main() {
       await tester.pump(const Duration(milliseconds: 700));
       expect(news(), ['text 4711']);
       await tester.pump(const Duration(milliseconds: 200));
+      expect(news(), [_request]);
+
+      // The same goes for the request after the PIN.
+      phone.report('security', ready: true);
+      await tester.pump(const Duration(seconds: 2));
+      expect(news(), isEmpty);
+      phone.report('security', ready: true, answer: true);
+      await tester.pump();
       expect(news(), ['enter']);
     });
+
+    testWidgets('the PC is asked again only when the PIN is on its way',
+        (tester) async {
+      phone.sendTime = const Duration(seconds: 1);
+      await giveFinger(tester, 'security', ready: true);
+      phone.report('security', ready: true, answer: true);
+      await tester.pump(const Duration(milliseconds: 1700));
+      expect(news(), ['text 4711']);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(news(), [_request]);
+      phone.report('security', ready: true, answer: true);
+      await tester.pump();
+      expect(news(), ['enter']);
+    });
+
+    for (final (what, answer) in <(String, void Function(_Phone))>[
+      ('has gone', (phone) => phone.report('none', answer: true)),
+      ('has no field', (phone) => phone.report('security', answer: true)),
+      (
+        'is another one',
+        (phone) => phone
+          ..report('none')
+          ..report('security', ready: true)
+          ..report('security', ready: true, answer: true)
+      ),
+      (
+        'is that of the sign-in screen',
+        (phone) => phone.report('sign_in', answer: true)
+      ),
+      ('is not told', (phone) {}),
+    ]) {
+      testWidgets(
+          'Enter stays out, without a word, when the prompt at that look $what',
+          (tester) async {
+        phone.pin.askByItself = false;
+        phone.report('security', ready: true);
+        phone.pin.typePin();
+        await tester.pump();
+        phone.finger.complete();
+        await tester.pump();
+        expect(news(), ['finger', _request]);
+        await typeIntoBox(tester);
+        answer(phone);
+        await tester.pump(const Duration(seconds: 7));
+        expect(news(), isEmpty);
+
+        // What the PC tells later changes nothing.
+        phone.report('security', ready: true, answer: true);
+        await tester.pump(const Duration(seconds: 2));
+        expect(news(), isEmpty);
+      });
+    }
 
     /// The PC shows its sign-in screen at the look after the finger. The phone
     /// wakes the screen, and looks again after a pause.
@@ -439,9 +507,10 @@ void main() {
     testWidgets('the box gets the PIN and Enter, and nothing of the mouse',
         (tester) async {
       await giveFinger(tester, 'security', ready: true);
+      await typeIntoBox(tester);
       phone.report('security', ready: true, answer: true);
       await tester.pump(const Duration(seconds: 2));
-      expect(news(), ['text 4711', 'enter']);
+      expect(news(), ['enter']);
     });
 
     for (final (what, change, messages)
@@ -581,9 +650,10 @@ void main() {
       phone.report('security', ready: true, answer: true);
       await tester.pump();
       expect(news(), [_request]);
+      await typeIntoBox(tester);
       phone.report('security', ready: true, answer: true);
-      await tester.pump(const Duration(seconds: 1));
-      expect(news(), ['text 4711', 'enter']);
+      await tester.pump();
+      expect(news(), ['enter']);
     });
 
     testWidgets('an answer that never comes does not stop the next try',
@@ -650,6 +720,13 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
       expect(news(), ['text 4711']);
 
+      // While it waits for the PC before Enter.
+      await giveFinger(tester, 'security', ready: true);
+      await typeIntoBox(tester);
+      phone.pin.clear();
+      await tester.pump(const Duration(seconds: 2));
+      expect(news(), isEmpty);
+
       // The next session starts afresh.
       phone.report('security', ready: true);
       await tester.pump();
@@ -687,9 +764,10 @@ void main() {
         phone.finger.complete();
         await tester.pump();
         expect(news(), [_request]);
+        await typeIntoBox(tester);
         phone.report('security', ready: true, answer: true);
-        await tester.pump(const Duration(seconds: 1));
-        expect(news(), ['text 4711', 'enter']);
+        await tester.pump();
+        expect(news(), ['enter']);
         phone.report('security');
       }
     });
@@ -842,6 +920,10 @@ void main() {
       expect(news(), ['text 4711']);
       await expectBusy();
       await tester.pump(const Duration(seconds: 1));
+      expect(news(), [_request]);
+      await expectBusy();
+      phone.report('security', ready: true, answer: true);
+      await tester.pump();
       expect(news(), ['enter']);
 
       await store(tester);
