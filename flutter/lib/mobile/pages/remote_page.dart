@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common/preset_keys.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/touch_input.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/common/window_view.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -27,6 +29,9 @@ import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
 
 final initText = '1' * 1024;
+
+// Whether the keys row is switched on.
+final _keysRow = (bind.mainGetLocalOption(key: kOptionKeysRow) == 'Y').obs;
 
 // Workaround for Android (default input method, Microsoft SwiftKey keyboard) when using physical keyboard.
 // When connecting a physical keyboard, `KeyEvent.physicalKey.usbHidUsage` are wrong is using Microsoft SwiftKey keyboard.
@@ -442,11 +447,36 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
-  Widget _bottomWidget() => _showGestureHelp
-      ? getGestureHelp()
-      : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
-          ? getBottomAppBar()
-          : Offstage());
+  Widget _bottomWidget() {
+    final ffiModel = gFFI.ffiModel;
+    final Widget bar = _showGestureHelp
+        ? getGestureHelp()
+        : (_showBar && ffiModel.pi.displays.isNotEmpty
+            ? getBottomAppBar()
+            : Offstage());
+    if (!_keysRow.value ||
+        ffiModel.pi.displays.isEmpty ||
+        !ffiModel.keyboard ||
+        ffiModel.viewOnly) {
+      return bar;
+    }
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      // Under the gesture help and the soft keyboard the row is only out of sight:
+      // without it the view would be laid out again, and the zoom would be lost.
+      Offstage(
+          offstage: _showGestureHelp || keyboardVisibilityController.isVisible,
+          child: KeysRow(gFFI.inputModel, onHeight: _onKeysRowHeight)),
+      Flexible(child: bar),
+    ]);
+  }
+
+  void _onKeysRowHeight(double height) {
+    gFFI.canvasModel.keysRowHeight = height;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      // The row goes with the page too, and then there is no view any more.
+      if (mounted) gFFI.canvasModel.updateViewStyle();
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -796,6 +826,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final x = 120.0;
     final y = size.height;
     final mobileActionMenus = _getMobileActionMenus();
+    await gFFI.pinByFingerprint.checkPhone();
+    if (!mounted) return;
     final menus = toolbarControls(context, id, gFFI);
 
     final List<PopupMenuEntry<int>> more = [
@@ -1315,6 +1347,28 @@ void showOptions(
             child: Text(translate('Lock canvas')),
             value: gFFI.canvasModel.locked,
             onChanged: (value) => gFFI.canvasModel.setLocked(value == true)));
+    displayToggles.insert(
+        1,
+        TToggleMenu(
+            child: Text(translate('Keys row')),
+            value: _keysRow.value,
+            onChanged: (value) {
+              _keysRow.value = value == true;
+              bind.mainSetLocalOption(
+                  key: kOptionKeysRow, value: value == true ? 'Y' : '');
+            }));
+  }
+  // The gestures for an Android peer have no options.
+  final phoneControlsPc = isMobile && !gFFI.ffiModel.isPeerAndroid;
+  if (phoneControlsPc) {
+    displayToggles.insert(
+        2,
+        TToggleMenu(
+            child: Text(translate('Right click by touch')),
+            value: bind.mainGetLocalOption(key: kOptionTouchRightClick) == 'Y',
+            onChanged: (value) => bind.mainSetLocalOption(
+                key: kOptionTouchRightClick,
+                value: value == true ? 'Y' : 'N')));
   }
 
   List<TToggleMenu> privacyModeList = [];
@@ -1333,6 +1387,9 @@ void showOptions(
         (imageQualityRadios.isNotEmpty ? imageQualityRadios[0].groupValue : '')
             .obs;
     var codec = (codecRadios.isNotEmpty ? codecRadios[0].groupValue : '').obs;
+    var scrollSpeed = ScrollSpeed.fromOption(
+            bind.mainGetLocalOption(key: kOptionTouchScrollSpeed))
+        .obs;
     final radios = [
       for (var e in viewStyleRadios)
         Obx(() => getRadio<String>(
@@ -1374,6 +1431,21 @@ void showOptions(
                   }
                 : null)),
       if (codecRadios.isNotEmpty) const Divider(color: MyTheme.border),
+      if (phoneControlsPc) ...[
+        ListTile(
+            visualDensity: VisualDensity.compact,
+            title: Text(translate('Scroll speed'),
+                style: const TextStyle(fontWeight: FontWeight.bold))),
+        for (final speed in ScrollSpeed.values)
+          Obx(() => getRadio<ScrollSpeed>(
+                  Text(translate(speed.label)), speed, scrollSpeed.value, (v) {
+                if (v == null) return;
+                bind.mainSetLocalOption(
+                    key: kOptionTouchScrollSpeed, value: v.name);
+                scrollSpeed.value = v;
+              })),
+        const Divider(color: MyTheme.border),
+      ],
     ];
     final rxCursorToggleValues = cursorToggles.map((e) => e.value.obs).toList();
     final cursorTogglesList = cursorToggles

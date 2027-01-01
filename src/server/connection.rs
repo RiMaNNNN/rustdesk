@@ -18,7 +18,8 @@ use crate::platform::WallPaperRemover;
 use crate::portable_service::client as portable_client;
 use crate::{
     client::{
-        new_voice_call_request, new_voice_call_response, start_audio_thread, MediaData, MediaSender,
+        new_voice_call_request, new_voice_call_response, start_audio_thread_on, MediaData,
+        MediaSender,
     },
     display_service, ipc, privacy_mode, video_service, VERSION,
 };
@@ -504,6 +505,17 @@ const MILLI1: Duration = Duration::from_millis(1);
 const SEND_TIMEOUT_VIDEO: u64 = 12_000;
 const SEND_TIMEOUT_OTHER: u64 = SEND_TIMEOUT_VIDEO * 10;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Option of this device with the name of the playback device for the voice call of a session that
+/// controls it. Empty (the default) stands for the default playback device.
+const OPTION_VOICE_CALL_OUTPUT: &str = "voice-call-output";
+/// Option of this device that accepts such a voice call without a click on "Accept". Anything but
+/// "Y" (the default) waits for the click.
+const OPTION_VOICE_CALL_AUTO_ACCEPT: &str = "voice-call-auto-accept";
+/// Option of this device that leaves its audio input as it is during such a voice call, so that the
+/// session goes on hearing what it heard before. Anything but "Y" (the default) sends the default
+/// microphone instead.
+const OPTION_VOICE_CALL_KEEP_SOUND: &str = "voice-call-keep-sound";
 
 /// Whether the DRM backend can serve a Wayland login screen here.
 ///
@@ -3897,15 +3909,17 @@ impl Connection {
                         }
                         _ => {}
                     },
+                    // What a controller sends belongs to its voice call and is played whatever
+                    // `disable_audio` says: that is its choice not to hear this device.
                     Some(misc::Union::AudioFormat(format)) => {
-                        if !self.disable_audio {
-                            // Drop the audio sender previously.
-                            drop(std::mem::replace(&mut self.audio_sender, None));
-                            self.audio_sender = Some(start_audio_thread());
-                            self.audio_sender
-                                .as_ref()
-                                .map(|a| allow_err!(a.send(MediaData::AudioFormat(format))));
-                        }
+                        // Drop the audio sender previously.
+                        drop(std::mem::replace(&mut self.audio_sender, None));
+                        self.audio_sender = Some(start_audio_thread_on(|| {
+                            Config::get_option(OPTION_VOICE_CALL_OUTPUT)
+                        }));
+                        self.audio_sender
+                            .as_ref()
+                            .map(|a| allow_err!(a.send(MediaData::AudioFormat(format))));
                     }
                     #[cfg(feature = "flutter")]
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4002,17 +4016,17 @@ impl Connection {
                         request,
                         self.peer_keyboard_enabled(),
                     ),
+                    #[cfg(windows)]
+                    Some(misc::Union::SignInPinRequest(_)) => {
+                        sign_in_prompt::request(self.inner.id(), self.peer_keyboard_enabled())
+                    }
                     _ => {}
                 },
                 Some(message::Union::AudioFrame(frame)) => {
-                    if !self.disable_audio {
-                        if let Some(sender) = &self.audio_sender {
-                            allow_err!(sender.send(MediaData::AudioFrame(Box::new(frame))));
-                        } else {
-                            log::warn!(
-                                "Processing audio frame without the voice call audio sender."
-                            );
-                        }
+                    if let Some(sender) = &self.audio_sender {
+                        allow_err!(sender.send(MediaData::AudioFrame(Box::new(frame))));
+                    } else {
+                        log::warn!("Processing audio frame without the voice call audio sender.");
                     }
                 }
                 Some(message::Union::VoiceCallRequest(request)) => {
@@ -4021,8 +4035,16 @@ impl Connection {
                             NonZeroI64::new(request.req_timestamp)
                                 .unwrap_or(NonZeroI64::new(get_time()).unwrap()),
                         );
-                        // Notify the connection manager.
-                        self.send_to_cm(Data::VoiceCallIncoming);
+                        if Self::accepts_voice_call(
+                            &Config::get_option(OPTION_VOICE_CALL_AUTO_ACCEPT),
+                            self.is_authed_remote_conn(),
+                            self.peer_keyboard_enabled(),
+                        ) {
+                            self.handle_voice_call(true).await;
+                        } else {
+                            // Notify the connection manager.
+                            self.send_to_cm(Data::VoiceCallIncoming);
+                        }
                     } else {
                         self.close_voice_call().await;
                     }
@@ -4801,14 +4823,32 @@ impl Connection {
         }
     }
 
+    /// Returns whether this device accepts a requested voice call without a click on "Accept".
+    /// `option` is the text of [`OPTION_VOICE_CALL_AUTO_ACCEPT`]. `authorized` tells whether the
+    /// connection is authorized to control this device, and `may_control` whether it may use the
+    /// keyboard and the mouse: only such a session could click "Accept" itself.
+    fn accepts_voice_call(option: &str, authorized: bool, may_control: bool) -> bool {
+        option == "Y" && authorized && may_control
+    }
+
+    /// Returns whether an accepted voice call leaves the audio input of this device as it is, so
+    /// that the session goes on hearing what it heard before the call. `option` is the text of
+    /// [`OPTION_VOICE_CALL_KEEP_SOUND`].
+    fn voice_call_keeps_sound(option: &str) -> bool {
+        option == "Y"
+    }
+
     pub async fn handle_voice_call(&mut self, accepted: bool) {
         if let Some(ts) = self.voice_call_request_timestamp.take() {
             let msg = new_voice_call_response(ts.get(), accepted);
             if accepted {
-                crate::audio_service::set_voice_call_input_device(
-                    crate::get_default_sound_input(),
-                    false,
-                );
+                let keep_sound = Config::get_option(OPTION_VOICE_CALL_KEEP_SOUND);
+                if !Self::voice_call_keeps_sound(&keep_sound) {
+                    crate::audio_service::set_voice_call_input_device(
+                        crate::get_default_sound_input(),
+                        false,
+                    );
+                }
                 self.send_to_cm(Data::StartVoiceCall);
             } else {
                 self.send_to_cm(Data::CloseVoiceCall("".to_owned()));
@@ -6116,6 +6156,8 @@ impl Connection {
             Some(misc::Union::WindowRequest(_)) => "misc.window_request",
             Some(misc::Union::WindowList(_)) => "misc.window_list",
             Some(misc::Union::WindowRect(_)) => "misc.window_rect",
+            Some(misc::Union::SignInPinRequest(_)) => "misc.sign_in_pin_request",
+            Some(misc::Union::SignInPrompt(_)) => "misc.sign_in_prompt",
             Some(_) => "misc.other",
             None => "misc.empty",
         }
@@ -7929,7 +7971,7 @@ mod test {
     }
 
     #[test]
-    fn window_view_messages_are_limited_to_remote_sessions() {
+    fn window_view_and_sign_in_messages_are_limited_to_remote_sessions() {
         let messages = || {
             [
                 (
@@ -7944,6 +7986,14 @@ mod test {
                     misc_msg(|m| m.set_window_rect(WindowRect::new())),
                     "misc.window_rect",
                 ),
+                (
+                    misc_msg(|m| m.set_sign_in_pin_request(SignInPinRequest::new())),
+                    "misc.sign_in_pin_request",
+                ),
+                (
+                    misc_msg(|m| m.set_sign_in_prompt(SignInPrompt::new())),
+                    "misc.sign_in_prompt",
+                ),
             ]
         };
         assert_scopes(AuthConnType::Remote, messages().map(|(m, _)| (m, None)));
@@ -7954,6 +8004,28 @@ mod test {
             AuthConnType::PortForward,
         ] {
             assert_scopes(conn_type, messages().map(|(m, name)| (m, Some(name))));
+        }
+    }
+
+    #[test]
+    fn a_voice_call_is_accepted_without_a_click_only_for_a_session_that_could_click() {
+        let accepts = Connection::accepts_voice_call;
+        assert!(accepts("Y", true, true));
+        // The option is off until it is set.
+        for option in ["", "N"] {
+            assert!(!accepts(option, true, true), "option {option:?}");
+        }
+        assert!(!accepts("Y", false, true), "not authorized to control");
+        assert!(!accepts("Y", true, false), "no keyboard and mouse");
+    }
+
+    #[test]
+    fn a_voice_call_keeps_the_sound_of_this_device_only_while_the_option_is_set() {
+        let keeps = Connection::voice_call_keeps_sound;
+        assert!(keeps("Y"));
+        // The option is off until it is set.
+        for option in ["", "N"] {
+            assert!(!keeps(option), "option {option:?}");
         }
     }
 

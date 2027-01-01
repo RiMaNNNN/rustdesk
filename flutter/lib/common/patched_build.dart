@@ -3,7 +3,7 @@
 
 /// One-line label shown on the home page and in About.
 const String kPatchedBuildLabel =
-    'Current Version Patched by CLAUDE - Jun, Oct & Dec 2026 - RustDesk 1.5.0 base (updater disabled)';
+    'Current Version Patched by CLAUDE - Jun, Oct, Dec 2026 & Jan 2027 - RustDesk 1.5.0 base (updater disabled)';
 
 /// Shown in place of the update switches, which this build removes.
 const String kPatchedBuildUpdaterNote =
@@ -118,8 +118,9 @@ const List<String> kMeshnetGuideDesign = [
       "a colon and the port in the ID field; it runs from device to device "
       "with no RustDesk server in between.",
   "Each device proves who it is with a key of its own. The first connection to "
-      "an address shows the fingerprint of that key, a short form of it that "
-      "can be compared by eye, and asks whether to trust it. RustDesk keeps "
+      "an address shows the fingerprint of that key and asks whether to trust "
+      "it. The fingerprint is the whole key, written as 64 hexadecimal digits "
+      "in 16 groups, so that it can be compared by eye. RustDesk keeps "
       "the trusted key and checks it silently at every later connection. When "
       "the key has changed, it stops and asks again.",
   "The RustDesk ID is not used on this path. With the IP whitelist on, a "

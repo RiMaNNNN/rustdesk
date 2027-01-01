@@ -2272,6 +2272,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::WindowList(list)) => self.handler.set_window_list(&list),
                     Some(misc::Union::WindowRect(rect)) => self.handler.set_window_rect(&rect),
+                    Some(misc::Union::SignInPrompt(prompt)) => {
+                        self.handler.set_sign_in_prompt(&prompt)
+                    }
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {

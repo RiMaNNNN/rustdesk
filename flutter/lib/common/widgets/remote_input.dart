@@ -7,6 +7,7 @@ import 'package:flutter/gestures.dart';
 
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/touch_input.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/input_model.dart';
@@ -85,6 +86,11 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
 /// mouseMode only:
 ///   DoubleFiner -> right click
 ///   HoldDrag -> left drag
+///
+/// A phone that controls a PC, both modes:
+///   two fingers -> mouse wheel or zoom
+///   three fingers -> move the canvas
+///   LongPress, DoubleFiner -> nothing unless "Right click by touch" is on
 class _RawTouchGestureDetectorRegionState
     extends State<RawTouchGestureDetectorRegion> {
   Offset _cacheLongPressPosition = Offset(0, 0);
@@ -92,6 +98,8 @@ class _RawTouchGestureDetectorRegionState
   int _cacheLongPressPositionTs = 0;
   double _mouseScrollIntegral = 0; // mouse scroll speed controller
   double _scale = 1;
+  final _twoFingers = TwoFingers(() => ScrollSpeed.fromOption(
+      bind.mainGetLocalOption(key: kOptionTouchScrollSpeed)));
 
   // Workaround tap down event when two fingers are used to scale(mobile)
   TapDownDetails? _lastTapDownDetails;
@@ -103,6 +111,7 @@ class _RawTouchGestureDetectorRegionState
   Offset _lastPosOfDoubleTapDown = Offset.zero;
   bool _touchModePanStarted = false;
   Offset _doubleFinerTapPosition = Offset.zero;
+  final _fingers = TouchFingers();
 
   // For mouse mode, we need to block the events when the cursor is in a blocked area.
   // So we need to cache the last tap down position.
@@ -117,11 +126,35 @@ class _RawTouchGestureDetectorRegionState
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
+  /// Whether a phone controls a PC. A camera of the PC has nothing to scroll
+  /// and keeps the gestures of the other controllers.
+  bool get phoneControlsPc =>
+      isMobile && !ffiModel.isPeerAndroid && !widget.isCamera;
+
+  /// Whether a long press and a tap with two fingers are a right click.
+  bool get rightClickByTouch =>
+      !phoneControlsPc ||
+      bind.mainGetLocalOption(key: kOptionTouchRightClick) == 'Y';
+
+  /// Whether a tap sends nothing. One of several fingers can count as a tap of
+  /// one finger when they lift, and a tap with two fingers sends nothing at all
+  /// when it is no right click.
+  bool get ignoreTap => _fingers.several && !rightClickByTouch;
+
+  /// Whether a finger that drags presses no button: it has stayed after a
+  /// gesture of several, or another one rests meanwhile.
+  bool get ignoreDrag => _fingers.several && phoneControlsPc;
+
   @override
   Widget build(BuildContext context) {
-    return RawGestureDetector(
-      child: widget.child,
-      gestures: makeGestures(context),
+    return Listener(
+      onPointerDown: _fingers.land,
+      onPointerUp: _fingers.leave,
+      onPointerCancel: _fingers.leave,
+      child: RawGestureDetector(
+        child: widget.child,
+        gestures: makeGestures(context),
+      ),
     );
   }
 
@@ -155,7 +188,7 @@ class _RawTouchGestureDetectorRegionState
   onTapUp(TapUpDetails d) async {
     final TapDownDetails? lastTapDownDetails = _lastTapDownDetails;
     _lastTapDownDetails = null;
-    if (isNotTouchBasedDevice()) {
+    if (isNotTouchBasedDevice() || ignoreTap) {
       return;
     }
     // Filter duplicate touch tap events on iOS (Magic Mouse issue).
@@ -176,7 +209,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTap() async {
-    if (isNotTouchBasedDevice()) {
+    if (isNotTouchBasedDevice() || ignoreTap) {
       return;
     }
     // Filter duplicate touch tap events on iOS (Magic Mouse issue).
@@ -209,7 +242,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onDoubleTap() async {
-    if (isNotTouchBasedDevice()) {
+    if (isNotTouchBasedDevice() || ignoreTap) {
       return;
     }
     if (ffiModel.touchMode && ffi.cursorModel.lastIsBlocked) {
@@ -255,7 +288,7 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
-    if (handleTouch) {
+    if (handleTouch && rightClickByTouch) {
       await inputModel.tapUp(MouseButtons.left);
     }
   }
@@ -266,6 +299,7 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (!ffi.ffiModel.isPeerMobile) {
+      if (!rightClickByTouch) return;
       if (handleTouch) {
         final isMoved = await ffi.cursorModel
             .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
@@ -317,14 +351,14 @@ class _RawTouchGestureDetectorRegionState
     // We can't use `d.localPosition` here because it's always (0, 0) on desktop.
     final isDesktopInRemoteRect = (isDesktop || isWebDesktop) &&
         ffi.cursorModel.isInRemoteRect(_doubleFinerTapPosition);
-    if (isMobileMouseMode || isDesktopInRemoteRect) {
+    if ((isMobileMouseMode && rightClickByTouch) || isDesktopInRemoteRect) {
       await inputModel.tap(MouseButtons.right);
     }
   }
 
   onHoldDragStart(DragStartDetails d) async {
     lastDeviceKind = d.kind;
-    if (isNotTouchBasedDevice()) {
+    if (isNotTouchBasedDevice() || ignoreDrag) {
       return;
     }
     if (!handleTouch) {
@@ -356,7 +390,7 @@ class _RawTouchGestureDetectorRegionState
     final TapDownDetails? lastTapDownDetails = _lastTapDownDetails;
     _lastTapDownDetails = null;
     lastDeviceKind = d.kind ?? lastDeviceKind;
-    if (isNotTouchBasedDevice()) {
+    if (isNotTouchBasedDevice() || ignoreDrag) {
       return;
     }
     if (handleTouch) {
@@ -472,6 +506,16 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
 
+    if (phoneControlsPc) {
+      final steps = _twoFingers.update(d);
+      if (_twoFingers.meaning != TwoFingerMeaning.pinch) {
+        // A pinch zooms from here on, so the picture does not jump.
+        _scale = d.scale;
+        if (steps != 0) await inputModel.scroll(steps);
+        return;
+      }
+    }
+
     if (canvasLocked) return;
 
     if ((isDesktop || isWebDesktop)) {
@@ -508,6 +552,7 @@ class _RawTouchGestureDetectorRegionState
     } else {
       // mobile
       _scale = 1;
+      _twoFingers.end();
       // No idea why we need to set the view style to "" here.
       // bind.sessionSetViewStyle(sessionId: sessionId, value: "");
     }
@@ -520,6 +565,12 @@ class _RawTouchGestureDetectorRegionState
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
       ? null
       : (d) {
+          if (phoneControlsPc) {
+            if (canvasLocked) return;
+            ffi.canvasModel.panX(d.delta.dx);
+            ffi.canvasModel.panY(d.delta.dy);
+            return;
+          }
           _mouseScrollIntegral += d.delta.dy / 4;
           if (_mouseScrollIntegral > 1) {
             inputModel.scroll(1);

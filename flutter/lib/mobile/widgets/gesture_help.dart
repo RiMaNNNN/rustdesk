@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 import 'package:toggle_switch/toggle_switch.dart';
 
@@ -83,6 +85,24 @@ class _GestureHelpState extends State<GestureHelp> {
       final n = (size.width / (minWidth + 2 * space)).floor();
       width = size.width / n - 2 * space;
     }
+    // In a browser three fingers turn the wheel and two move the canvas.
+    final mouseWheel = GestureInfo(
+        width,
+        isMobile
+            ? GestureIcons.iconGestureFDragUpDown_
+            : GestureIcons.iconGestureFThreeFingers,
+        translate(
+            isMobile ? "Two fingers up or down" : "Three-Finger vertically"),
+        translate("Mouse Wheel"));
+    final canvasMove = GestureInfo(
+        width,
+        isMobile
+            ? GestureIcons.iconGestureFThreeFingers
+            : GestureIcons.iconGestureFDrag,
+        translate(isMobile ? "Three-finger move" : "Two-Finger Move"),
+        translate("Canvas Move"));
+    final rightClickByTouch = !isMobile ||
+        bind.mainGetLocalOption(key: kOptionTouchRightClick) == 'Y';
     return Center(
         child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 12.0),
@@ -286,26 +306,19 @@ class _GestureHelpState extends State<GestureHelp> {
                               GestureIcons.iconMobileTouch,
                               translate("One-Finger Tap"),
                               translate("Left Mouse")),
-                          GestureInfo(
-                              width,
-                              GestureIcons.iconGesturePressHold,
-                              translate("One-Long Tap"),
-                              translate("Right Mouse")),
+                          if (rightClickByTouch)
+                            GestureInfo(
+                                width,
+                                GestureIcons.iconGesturePressHold,
+                                translate("One-Long Tap"),
+                                translate("Right Mouse")),
                           GestureInfo(
                               width,
                               GestureIcons.iconGestureFSwipeRight,
                               translate("One-Finger Move"),
                               translate("Mouse Drag")),
-                          GestureInfo(
-                              width,
-                              GestureIcons.iconGestureFThreeFingers,
-                              translate("Three-Finger vertically"),
-                              translate("Mouse Wheel")),
-                          GestureInfo(
-                              width,
-                              GestureIcons.iconGestureFDrag,
-                              translate("Two-Finger Move"),
-                              translate("Canvas Move")),
+                          mouseWheel,
+                          canvasMove,
                           GestureInfo(
                               width,
                               GestureIcons.iconGesturePinch,
@@ -318,26 +331,19 @@ class _GestureHelpState extends State<GestureHelp> {
                               GestureIcons.iconMobileTouch,
                               translate("One-Finger Tap"),
                               translate("Left Mouse")),
-                          GestureInfo(
-                              width,
-                              GestureIcons.iconGesturePressHold,
-                              translate("One-Long Tap"),
-                              translate("Right Mouse")),
+                          if (rightClickByTouch)
+                            GestureInfo(
+                                width,
+                                GestureIcons.iconGesturePressHold,
+                                translate("One-Long Tap"),
+                                translate("Right Mouse")),
                           GestureInfo(
                               width,
                               GestureIcons.iconGestureFSwipeRight,
                               translate("Double Tap & Move"),
                               translate("Mouse Drag")),
-                          GestureInfo(
-                              width,
-                              GestureIcons.iconGestureFThreeFingers,
-                              translate("Three-Finger vertically"),
-                              translate("Mouse Wheel")),
-                          GestureInfo(
-                              width,
-                              GestureIcons.iconGestureFDrag,
-                              translate("Two-Finger Move"),
-                              translate("Canvas Move")),
+                          mouseWheel,
+                          canvasMove,
                           GestureInfo(
                               width,
                               GestureIcons.iconGesturePinch,

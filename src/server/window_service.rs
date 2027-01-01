@@ -16,7 +16,7 @@ use std::{
 use winapi::{
     shared::{
         minwindef::{BOOL, FALSE, LPARAM, TRUE},
-        windef::{HWND, RECT},
+        windef::{HWND, POINT, RECT},
         winerror::S_OK,
     },
     um::{
@@ -244,7 +244,8 @@ impl WindowView {
         self.followed = Some(followed);
     }
 
-    /// Tells the owner where the followed window is, unless it knows already.
+    /// Tells the owner where the followed window is, how high its title bar and how dense its
+    /// monitor are, unless it knows all that already.
     ///
     /// While the lock screen or a consent prompt covers the desktop, that is the whole display
     /// the owner was told last, because a prompt can lie beside the window. An owner that was told
@@ -262,7 +263,7 @@ impl WindowView {
             self.release(desktop);
             return;
         }
-        let (display, rect) = match place_of(&desktop.family(id)) {
+        let (display, rect, title_bar) = match place_of(&desktop.family(id)) {
             Place::Gone => {
                 self.release(desktop);
                 send_closed(sp, owner, id);
@@ -281,13 +282,13 @@ impl WindowView {
                     right: display.x + display.width,
                     bottom: display.y + display.height,
                 };
-                (told.display, whole)
+                (told.display, whole, 0)
             }
             Place::At(rect) => {
                 let Some(display) = display_of(rect, displays) else {
                     return;
                 };
-                (display as i32, rect)
+                (display as i32, rect, desktop.title_bar(id))
             }
             Place::Unknown => return,
         };
@@ -299,6 +300,8 @@ impl WindowView {
             y: rect.top,
             width,
             height,
+            title_bar,
+            dpi: desktop.dpi(id) as _,
             ..Default::default()
         };
         if followed.told.as_ref() != Some(&rect) {
@@ -380,11 +383,11 @@ impl From<RECT> for Rect {
 
 /// How a top-level window is shown.
 #[derive(Clone, Default)]
-struct Shown {
-    visible: bool,
+pub(super) struct Shown {
+    pub(super) visible: bool,
     /// Hidden by the window manager: a store app in the background, or a window of another
     /// virtual desktop.
-    cloaked: bool,
+    pub(super) cloaked: bool,
     minimized: bool,
     /// The program has not answered Windows for some seconds. Windows may show a stand-in for the
     /// window and hide the window itself until the program answers again.
@@ -460,6 +463,21 @@ fn place_of(family: &[Shown]) -> Place {
     }
 }
 
+/// The height of a window's standard title bar, from the top of its visible frame; 0 when it has
+/// none or its program draws its own.
+///
+/// - `frame`: the visible frame.
+/// - `bar`: the title bar that goes with the style of the window, empty if that has none. Windows
+///   tells it also for a program that draws its own in the same place.
+/// - `client_top`: the top of the area in which the program draws. It is the lower edge of a
+///   standard title bar, or lies below it when a menu bar comes between.
+fn title_bar_height(frame: Rect, bar: Rect, client_top: i32) -> i32 {
+    if bar.is_empty() || client_top < bar.bottom {
+        return 0;
+    }
+    bar.bottom - frame.top
+}
+
 /// The index of the display that holds the center of `rect`, by the rule of
 /// `platform::get_focused_display`; `None` if the center lies on no display.
 fn display_of(rect: Rect, displays: &[DisplayInfo]) -> Option<usize> {
@@ -515,14 +533,21 @@ fn placed(outer: Rect, frame: Rect, size: (i32, i32), work: Rect) -> Rect {
 /// and has its old place when it is shown again. Otherwise it goes back without being activated;
 /// only maximizing it does that, as Windows has no other way.
 ///
+/// While the program of the window does not answer, the placement is marked as a request that
+/// Windows leaves for the program and does not wait for. The window is not taken as hidden then,
+/// because it may be Windows that hides it, behind a stand-in.
+///
 /// - `placement`: the placement it had before it was fitted, normal or maximized.
-/// - `visible`, `minimized`: how it is shown now.
-fn placement_back(placement: WINDOWPLACEMENT, visible: bool, minimized: bool) -> WINDOWPLACEMENT {
+/// - `now`: how it is shown now.
+fn placement_back(placement: WINDOWPLACEMENT, now: &Shown) -> WINDOWPLACEMENT {
     let mut back = placement;
     let maximized = placement.showCmd == SW_SHOWMAXIMIZED as u32;
-    if !visible {
+    if now.hung {
+        back.flags |= WPF_ASYNCWINDOWPLACEMENT;
+    }
+    if !now.visible && !now.hung {
         back.showCmd = SW_HIDE as _;
-    } else if minimized {
+    } else if now.minimized {
         back.showCmd = SW_SHOWMINIMIZED as _;
         if maximized {
             back.flags |= WPF_RESTORETOMAXIMIZED;
@@ -554,6 +579,13 @@ trait Desktop {
     /// window is destroyed. A cover changes nothing about it.
     fn family(&self, id: u64) -> Vec<Shown>;
 
+    /// The height of the window's standard title bar in pixels, from the top of its visible frame;
+    /// 0 when it has none or its program draws its own.
+    fn title_bar(&self, id: u64) -> i32;
+
+    /// The density of the window's monitor, 96 at a scale of 100 %.
+    fn dpi(&self, id: u64) -> u32;
+
     /// Restores the window if it is minimized.
     fn restore(&self, id: u64);
 
@@ -569,7 +601,8 @@ trait Desktop {
     /// 96 DPI.
     fn fit(&self, id: u64, fit: (i32, i32));
 
-    /// Puts the window back where it was when `kept` was taken.
+    /// Puts the window back where it was when `kept` was taken. While its program does not answer
+    /// this returns at once, and the window goes back when the program answers again.
     fn put_back(&self, id: u64, kept: Kept);
 }
 
@@ -601,6 +634,31 @@ impl Desktop for Win32 {
             .collect()
     }
 
+    fn title_bar(&self, id: u64) -> i32 {
+        let hwnd = id as usize as HWND;
+        let mut client = POINT { x: 0, y: 0 };
+        unsafe {
+            let mut info: TITLEBARINFO = mem::zeroed();
+            info.cbSize = mem::size_of::<TITLEBARINFO>() as _;
+            // Unlike the message WM_GETTITLEBARINFOEX this never waits for the program.
+            GetTitleBarInfo(hwnd, &mut info);
+            ClientToScreen(hwnd, &mut client);
+            title_bar_height(visible_frame(hwnd), info.rcTitleBar.into(), client.y)
+        }
+    }
+
+    fn dpi(&self, id: u64) -> u32 {
+        let (mut dpi, mut dpi_y) = (0, 0);
+        unsafe {
+            let monitor = MonitorFromWindow(id as usize as HWND, MONITOR_DEFAULTTONEAREST);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) != S_OK {
+                // The window or its monitor is gone since a moment ago.
+                return USER_DEFAULT_SCREEN_DPI as _;
+            }
+        }
+        dpi
+    }
+
     fn restore(&self, id: u64) {
         let hwnd = id as usize as HWND;
         unsafe {
@@ -611,22 +669,7 @@ impl Desktop for Win32 {
     }
 
     fn bring_to_front(&self, id: u64) {
-        let hwnd = id as usize as HWND;
-        unsafe {
-            if SetForegroundWindow(hwnd) != FALSE {
-                return;
-            }
-            // Windows refuses while another program has the user's last input. The program that
-            // sent the last input itself is let through, so send a mouse move of no distance.
-            Enigo::new().mouse_move_relative(0, 0);
-            if SetForegroundWindow(hwnd) == FALSE {
-                hbb_common::throttled_log!(
-                    Duration::from_secs(10),
-                    warn,
-                    "Windows does not let a window come to the front"
-                );
-            }
-        }
+        bring_window_to_front(id as usize as _);
     }
 
     fn placement(&self, id: u64) -> Option<Kept> {
@@ -649,41 +692,40 @@ impl Desktop for Win32 {
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut info: MONITORINFO = mem::zeroed();
             info.cbSize = mem::size_of::<MONITORINFO>() as _;
-            let (mut dpi, mut dpi_y) = (0, 0);
-            if GetMonitorInfoW(monitor, &mut info) == FALSE
-                || GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) != S_OK
-            {
+            if GetMonitorInfoW(monitor, &mut info) == FALSE {
                 return;
             }
             let work = info.rcWork.into();
             let sizable = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0;
             let frame = visible_frame(hwnd);
-            let size = fit_size(fit, dpi, work, frame, sizable);
-            set_outer_rect(hwnd, placed(outer_rect(hwnd), frame, size, work));
+            let size = fit_size(fit, self.dpi(id), work, frame, sizable);
+            set_outer_rect(hwnd, placed(outer_rect(hwnd), frame, size, work), false);
             // A program may not let its window get that small: keep in the work area what it took.
             let frame = visible_frame(hwnd);
-            set_outer_rect(hwnd, placed(outer_rect(hwnd), frame, frame.size(), work));
+            set_outer_rect(
+                hwnd,
+                placed(outer_rect(hwnd), frame, frame.size(), work),
+                false,
+            );
         }
     }
 
     fn put_back(&self, id: u64, kept: Kept) {
         let hwnd = id as usize as HWND;
         unsafe {
-            // The calls below would wait for a program that does not answer.
-            if IsWindow(hwnd) == FALSE || IsHungAppWindow(hwnd) != FALSE {
+            if IsWindow(hwnd) == FALSE {
                 return;
             }
-            let back = placement_back(
-                kept.placement,
-                IsWindowVisible(hwnd) != FALSE,
-                IsIconic(hwnd) != FALSE,
-            );
+            // Looked at once: a program takes the requests below in their order only when both of
+            // them are left for it, or neither is.
+            let now = shown(hwnd);
+            let back = placement_back(kept.placement, &now);
             SetWindowPlacement(hwnd, &back);
             // Not onto a display that is gone.
             if back.showCmd == SW_SHOWNOACTIVATE as u32
                 && !MonitorFromRect(&kept.outer, MONITOR_DEFAULTTONULL).is_null()
             {
-                set_outer_rect(hwnd, kept.outer.into());
+                set_outer_rect(hwnd, kept.outer.into(), now.hung);
             }
         }
     }
@@ -691,14 +733,14 @@ impl Desktop for Win32 {
 
 /// Puts this thread on the desktop that holds the user's windows. The service that starts the
 /// installed program names no desktop, so Windows decides on which one a new thread looks.
-fn use_desktop_of_user() {
+pub(super) fn use_desktop_of_user() {
     let name = wide_string("Default");
     unsafe {
         let former = GetThreadDesktop(GetCurrentThreadId());
         let desktop = OpenDesktopW(name.as_ptr(), 0, FALSE, MAXIMUM_ALLOWED);
         if desktop.is_null() || SetThreadDesktop(desktop) == FALSE {
             log::error!(
-                "The window view has no access to the user's desktop: {}",
+                "No access to the user's desktop: {}",
                 io::Error::last_os_error()
             );
             return;
@@ -707,7 +749,26 @@ fn use_desktop_of_user() {
     }
 }
 
-fn top_level_windows() -> Vec<HWND> {
+/// Puts a window in front of all others. When Windows refuses that, the log says so.
+pub(super) fn bring_window_to_front(hwnd: HWND) {
+    unsafe {
+        if SetForegroundWindow(hwnd) != FALSE {
+            return;
+        }
+        // Windows refuses while another program has the user's last input. The program that
+        // sent the last input itself is let through, so send a mouse move of no distance.
+        Enigo::new().mouse_move_relative(0, 0);
+        if SetForegroundWindow(hwnd) == FALSE {
+            hbb_common::throttled_log!(
+                Duration::from_secs(10),
+                warn,
+                "Windows does not let a window come to the front"
+            );
+        }
+    }
+}
+
+pub(super) fn top_level_windows() -> Vec<HWND> {
     unsafe extern "system" fn add(hwnd: HWND, windows: LPARAM) -> BOOL {
         (*(windows as *mut Vec<HWND>)).push(hwnd);
         TRUE
@@ -735,7 +796,7 @@ fn window(hwnd: HWND) -> Window {
     }
 }
 
-fn shown(hwnd: HWND) -> Shown {
+pub(super) fn shown(hwnd: HWND) -> Shown {
     let mut cloaked = 0u32;
     unsafe {
         DwmGetWindowAttribute(
@@ -756,7 +817,7 @@ fn shown(hwnd: HWND) -> Shown {
 }
 
 /// The name of a window's class, which says what kind of window it is.
-fn class_name(hwnd: HWND) -> String {
+pub(super) fn class_name(hwnd: HWND) -> String {
     // Longer than the names it is compared with, as Windows cuts a name that does not fit.
     let mut class = [0; 32];
     let length = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as _) };
@@ -805,8 +866,15 @@ fn visible_frame(hwnd: HWND) -> Rect {
 }
 
 /// Moves and sizes a window and leaves the order of the windows as it is.
-fn set_outer_rect(hwnd: HWND, rect: Rect) {
+///
+/// - `posted`: whether Windows leaves the request for the program of the window, which carries it
+///   out when it next reads its messages. Otherwise the call waits for the program.
+fn set_outer_rect(hwnd: HWND, rect: Rect, posted: bool) {
     let (width, height) = rect.size();
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    if posted {
+        flags |= SWP_ASYNCWINDOWPOS;
+    }
     unsafe {
         SetWindowPos(
             hwnd,
@@ -815,13 +883,13 @@ fn set_outer_rect(hwnd: HWND, rect: Rect) {
             rect.top,
             width,
             height,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            flags,
         );
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use hbb_common::tokio::{
         sync::mpsc::{unbounded_channel, UnboundedReceiver},
@@ -837,7 +905,7 @@ mod tests {
         um::{libloaderapi::LoadLibraryA, winnt::GENERIC_ALL},
     };
 
-    type Received = UnboundedReceiver<(Instant, Arc<Message>)>;
+    pub(in crate::server) type Received = UnboundedReceiver<(Instant, Arc<Message>)>;
 
     const OWN_PROGRAM: &str = r"C:\Program Files\RustDesk\rustdesk.exe";
     const FRAME_7: Rect = rect(100, 100, 900, 700);
@@ -1057,6 +1125,96 @@ mod tests {
     }
 
     #[test]
+    fn a_title_bar_is_a_standard_one_when_the_program_draws_below_it() {
+        // What Windows 11 tells at 96 DPI.
+        let bar = rect(130, 108, 892, 131);
+        let (maximized, its_bar) = (rect(0, 0, 1920, 1040), rect(22, 0, 1920, 23));
+        let (above, bar_above) = (rect(0, -1080, 800, -480), rect(30, -1072, 792, -1049));
+        let (over_the_edge, none) = (rect(0, -5, 800, 600), Rect::default());
+        let cases = [
+            ("standard", FRAME_7, bar, 131, 31),
+            ("with a menu bar below it", FRAME_7, bar, 151, 31),
+            ("maximized", maximized, its_bar, 23, 23),
+            ("above the main display", above, bar_above, -1049, 31),
+            ("drawn by the program", FRAME_7, bar, 100, 0),
+            ("drawn by the program, maximized", maximized, its_bar, -8, 0),
+            ("none, a border", FRAME_7, none, 107, 0),
+            ("none, over the upper edge", over_the_edge, none, 2, 0),
+        ];
+        for (name, frame, bar, client_top, height) in cases {
+            assert_eq!(title_bar_height(frame, bar, client_top), height, "{name}");
+        }
+    }
+
+    /// Puts the calling thread on a desktop of its own, which is never shown and ends with its last
+    /// handle.
+    ///
+    /// The process does without text input methods from then on. Windows would serve them on such a
+    /// desktop by a thread inside the process, and closing a window can wait for that thread
+    /// without end.
+    ///
+    /// - `name`: what the desktop is called; the tests run side by side, so each has another name.
+    pub(in crate::server) fn enter_hidden_desktop(name: &str) {
+        #[link(name = "imm32")]
+        extern "system" {
+            fn ImmDisableIME(thread: u32) -> BOOL;
+        }
+        unsafe {
+            // All threads of the process.
+            ImmDisableIME(u32::MAX);
+            let desktop = CreateDesktopW(
+                wide_string(name).as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+                GENERIC_ALL,
+                ptr::null_mut(),
+            );
+            assert_ne!(SetThreadDesktop(desktop), FALSE);
+        }
+    }
+
+    #[test]
+    fn the_title_bar_is_read_from_a_window() {
+        enter_hidden_desktop("RustDesk title bar test");
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let (no_menu, menu) = (ptr::null_mut(), CreateMenu());
+            AppendMenuW(menu, MF_STRING, 1, wide_string("File").as_ptr());
+            for (name, style, menu, has_title_bar) in [
+                ("standard", WS_OVERLAPPEDWINDOW, no_menu, true),
+                ("with a menu bar", WS_OVERLAPPEDWINDOW, menu, true),
+                ("without one", WS_POPUP | WS_THICKFRAME, no_menu, false),
+            ] {
+                let hwnd = CreateWindowExW(
+                    0,
+                    wide_string("STATIC").as_ptr(),
+                    ptr::null(),
+                    style | WS_VISIBLE,
+                    100,
+                    100,
+                    900,
+                    700,
+                    ptr::null_mut(),
+                    menu,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                let (id, dpi) = (hwnd as usize as u64, GetDpiForWindow(hwnd));
+                let metric = |index| GetSystemMetricsForDpi(index, dpi);
+                let height =
+                    metric(SM_CYSIZEFRAME) + metric(SM_CXPADDEDBORDER) + metric(SM_CYCAPTION);
+                let expected = if has_title_bar { height } else { 0 };
+                assert_eq!(Win32.title_bar(id), expected, "{name}");
+                assert_eq!(Win32.dpi(id), dpi, "{name}");
+                DestroyWindow(hwnd);
+                assert_eq!(Win32.title_bar(id), 0, "{name}, destroyed");
+                assert_eq!(Win32.dpi(id), 96, "{name}, destroyed");
+            }
+        }
+    }
+
+    #[test]
     fn the_display_of_a_rectangle_is_the_one_under_its_center() {
         let cases = [
             ("on the main display", FRAME_7, Some(0)),
@@ -1072,6 +1230,19 @@ mod tests {
         for (name, rect, display) in cases {
             assert_eq!(display_of(rect, &displays()), display, "{name}");
         }
+    }
+
+    /// The command and the flags that put a window back.
+    ///
+    /// - `before`: the command that shows it as it was before it was fitted.
+    /// - `now`: how it is shown now.
+    fn command_back(before: i32, now: Shown) -> (i32, u32) {
+        let mut placement: WINDOWPLACEMENT = unsafe { mem::zeroed() };
+        placement.showCmd = before as _;
+        placement.rcNormalPosition.left = 77;
+        let back = placement_back(placement, &now);
+        assert_eq!(back.rcNormalPosition.left, 77);
+        (back.showCmd as _, back.flags)
     }
 
     #[test]
@@ -1099,15 +1270,59 @@ mod tests {
             ),
         ];
         for (name, before, (visible, minimized), show, flags) in cases {
-            let mut placement: WINDOWPLACEMENT = unsafe { mem::zeroed() };
-            placement.showCmd = before as _;
-            placement.rcNormalPosition.left = 77;
-            let back = placement_back(placement, visible, minimized);
-            assert_eq!(
-                (back.showCmd, back.flags, back.rcNormalPosition.left),
-                (show as u32, flags, 77),
-                "{name}"
-            );
+            let now = Shown {
+                visible,
+                minimized,
+                ..Default::default()
+            };
+            assert_eq!(command_back(before, now), (show, flags), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_does_not_answer_is_not_waited_for_and_its_window_is_shown() {
+        let (normal, maximized) = (SW_SHOWNORMAL, SW_SHOWMAXIMIZED);
+        let cases = [
+            ("normal", normal, (true, false), SW_SHOWNOACTIVATE, 0),
+            ("maximized", maximized, (true, false), SW_SHOWMAXIMIZED, 0),
+            (
+                "normal, behind a stand-in",
+                normal,
+                (false, false),
+                SW_SHOWNOACTIVATE,
+                0,
+            ),
+            (
+                "maximized, behind a stand-in",
+                maximized,
+                (false, false),
+                SW_SHOWMAXIMIZED,
+                0,
+            ),
+            (
+                "minimized since",
+                normal,
+                (false, true),
+                SW_SHOWMINIMIZED,
+                0,
+            ),
+            (
+                "maximized, minimized since",
+                maximized,
+                (false, true),
+                SW_SHOWMINIMIZED,
+                WPF_RESTORETOMAXIMIZED,
+            ),
+        ];
+        for (name, before, (visible, minimized), show, flags) in cases {
+            let now = Shown {
+                visible,
+                minimized,
+                hung: true,
+                ..Default::default()
+            };
+            let posted = (show, flags | WPF_ASYNCWINDOWPLACEMENT);
+            assert_eq!(command_back(before, now), posted, "{name}");
         }
     }
 
@@ -1148,20 +1363,10 @@ mod tests {
 
     #[test]
     fn the_service_looks_at_the_desktop_of_the_user() {
-        let name = wide_string("RustDesk window view test");
+        enter_hidden_desktop("RustDesk window view test");
+        service::Reset::init(&mut WindowView::default());
         let mut now = [0u16; 32];
         unsafe {
-            // Start on another desktop. It is never shown and ends with its last handle.
-            let other = CreateDesktopW(
-                name.as_ptr(),
-                ptr::null(),
-                ptr::null_mut(),
-                0,
-                GENERIC_ALL,
-                ptr::null_mut(),
-            );
-            assert_ne!(SetThreadDesktop(other), FALSE);
-            service::Reset::init(&mut WindowView::default());
             GetUserObjectInformationW(
                 GetThreadDesktop(GetCurrentThreadId()) as _,
                 UOI_NAME as _,
@@ -1214,6 +1419,9 @@ mod tests {
     struct MadeUp {
         windows: RefCell<Vec<Window>>,
         covered: Cell<bool>,
+        /// The height of the title bar of every window, and the density of every monitor.
+        title_bar: Cell<i32>,
+        dpi: Cell<u32>,
         done: RefCell<Vec<String>>,
     }
 
@@ -1256,6 +1464,14 @@ mod tests {
             let mut windows = self.windows.borrow().clone();
             windows.retain(|w| w.id == id);
             windows.into_iter().map(|w| w.shown).collect()
+        }
+
+        fn title_bar(&self, _id: u64) -> i32 {
+            self.title_bar.get()
+        }
+
+        fn dpi(&self, _id: u64) -> u32 {
+            self.dpi.get()
         }
 
         fn restore(&self, id: u64) {
@@ -1345,10 +1561,11 @@ mod tests {
     }
 
     impl Scene<MadeUp> {
-        /// The windows 7 and 8, of two different displays.
+        /// The windows 7 and 8, of two different displays. Their program draws its own title bar.
         fn new() -> Self {
             let desktop = MadeUp::default();
             *desktop.windows.borrow_mut() = vec![notepad(7, FRAME_7), notepad(8, FRAME_8)];
+            desktop.dpi.set(96);
             Self::over(desktop, displays())
         }
 
@@ -1363,14 +1580,14 @@ mod tests {
     }
 
     /// Subscribes a connection; returns the channel to its controller.
-    fn connect(sp: &GenericService, conn: i32) -> Received {
+    pub(in crate::server) fn connect(sp: &GenericService, conn: i32) -> Received {
         let (tx, rx) = unbounded_channel();
         sp.on_subscribe(ConnInner::new(conn, Some(tx), None));
         rx
     }
 
     /// What a connection was sent since the last call.
-    fn sent(rx: &mut Received) -> Vec<misc::Union> {
+    pub(in crate::server) fn sent(rx: &mut Received) -> Vec<misc::Union> {
         std::iter::from_fn(|| rx.try_recv().ok())
             .map(|(_, msg)| msg.misc().union.clone().unwrap())
             .collect()
@@ -1385,7 +1602,12 @@ mod tests {
         })
     }
 
+    /// What tells a window without a standard title bar on a monitor of 96 DPI.
     fn at(id: u64, display: i32, frame: Rect) -> misc::Union {
+        at_with(id, display, frame, 0, 96)
+    }
+
+    fn at_with(id: u64, display: i32, frame: Rect, title_bar: i32, dpi: i32) -> misc::Union {
         let (width, height) = frame.size();
         misc::Union::WindowRect(WindowRect {
             id,
@@ -1394,6 +1616,8 @@ mod tests {
             y: frame.top,
             width,
             height,
+            title_bar,
+            dpi,
             ..Default::default()
         })
     }
@@ -1446,6 +1670,50 @@ mod tests {
         scene.pass(&[]);
         assert_eq!(sent(&mut scene.first), [], "minimized");
         assert_eq!(sent(&mut scene.second), []);
+    }
+
+    #[test]
+    fn a_followed_window_is_told_with_its_title_bar_and_the_density_of_its_monitor() {
+        let mut scene = Scene::new();
+        scene.desktop.title_bar.set(31);
+        scene.pass(&[(1, focus(7, 0, 0))]);
+        let standard = at_with(7, 0, FRAME_7, 31, 96);
+        assert_eq!(sent(&mut scene.first), [standard.clone()]);
+        scene.pass(&[]);
+        assert_eq!(sent(&mut scene.first), [], "nothing has changed");
+
+        scene.desktop.dpi.set(144);
+        scene.pass(&[]);
+        let denser = at_with(7, 0, FRAME_7, 31, 144);
+        assert_eq!(sent(&mut scene.first), [denser], "another density");
+        scene.desktop.dpi.set(96);
+        scene.pass(&[]);
+        assert_eq!(sent(&mut scene.first), [standard], "the first again");
+
+        // Its program draws its own now, as in full screen.
+        scene.desktop.title_bar.set(0);
+        scene.pass(&[]);
+        assert_eq!(sent(&mut scene.first), [at(7, 0, FRAME_7)]);
+    }
+
+    #[test]
+    fn a_covered_desktop_has_no_title_bar() {
+        let mut scene = Scene::new();
+        scene.desktop.title_bar.set(47);
+        scene.desktop.dpi.set(144);
+        scene.pass(&[(1, focus(8, 0, 0))]);
+        let window = at_with(8, 1, FRAME_8, 47, 144);
+        assert_eq!(sent(&mut scene.first), [window.clone()]);
+
+        scene.desktop.covered.set(true);
+        scene.pass(&[]);
+        assert_eq!(
+            sent(&mut scene.first),
+            [at_with(8, 1, LEFT_DISPLAY, 0, 144)]
+        );
+        scene.desktop.covered.set(false);
+        scene.pass(&[]);
+        assert_eq!(sent(&mut scene.first), [window]);
     }
 
     #[test]
@@ -1686,14 +1954,67 @@ mod tests {
         assert_eq!(sent(&mut scene.second), []);
     }
 
+    #[test]
+    fn every_window_that_a_connection_fitted_is_back_in_its_place_at_its_end() {
+        let mut scene = Scene::new();
+        let frame_9 = rect(300, 50, 1000, 650);
+        scene.desktop.windows.borrow_mut().push(notepad(9, frame_9));
+        for id in [7, 8, 9] {
+            scene.pass(&[(1, focus(id, 400, 800))]);
+            assert_eq!(scene.desktop.frame(id).size(), (400, 800));
+        }
+        scene.sp.on_unsubscribe(1);
+        scene.pass(&[]);
+        let mut back = scene.desktop.done();
+        back.retain(|done| done.starts_with("back"));
+        assert_eq!(back, ["back 7", "back 8", "back 9"], "each once");
+        assert_eq!(scene.desktop.frame(7), FRAME_7);
+        assert_eq!(scene.desktop.frame(8), FRAME_8);
+        assert_eq!(scene.desktop.frame(9), frame_9);
+    }
+
+    #[test]
+    fn a_window_that_its_user_moved_between_two_views_goes_back_to_where_it_was_moved() {
+        let mut scene = Scene::after(focus(7, 400, 800));
+        scene.pass(&[(1, focus(8, 400, 800))]);
+        assert_eq!(scene.desktop.frame(7), FRAME_7);
+        let moved = rect(600, 50, 1500, 950);
+        scene.desktop.change(7, |w| w.frame = moved);
+        scene.pass(&[(1, focus(7, 400, 800))]);
+        scene.sp.on_unsubscribe(1);
+        scene.pass(&[]);
+        assert_eq!(scene.desktop.frame(7), moved);
+        assert_eq!(scene.desktop.frame(8), FRAME_8);
+    }
+
+    #[test]
+    fn a_window_goes_back_also_when_its_program_does_not_answer_at_the_end() {
+        let mut scene = Scene::after(focus(7, 400, 800));
+        // Windows shows a stand-in for it.
+        scene.desktop.change(7, |w| {
+            w.hung = true;
+            w.visible = false;
+        });
+        scene.sp.on_unsubscribe(1);
+        scene.pass(&[]);
+        assert_eq!(scene.desktop.done(), ["back 7"]);
+    }
+
     const LIVE_TITLE: &str = "RustDesk window view test";
     /// Asks the live window for a context menu at the point (`wParam`, `lParam`).
     const LIVE_MENU: u32 = WM_APP;
+    /// Makes the thread of the live window sleep for `wParam` milliseconds, or until it is woken. It
+    /// reads no messages then.
+    const LIVE_SLEEP: u32 = WM_APP + 1;
 
-    /// Opens a window on a thread of its own, which ends when the window is destroyed.
-    fn open_live_window() -> (HWND, thread::JoinHandle<()>) {
+    /// Opens a window on the desktop of the caller. It has a thread of its own, which ends when the
+    /// window is destroyed. A message on the channel wakes that thread from its sleep.
+    fn open_live_window() -> (HWND, thread::JoinHandle<()>, mpsc::Sender<()>) {
         let (tx, rx) = mpsc::channel();
+        let (wake, woken) = mpsc::channel();
+        let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) } as usize;
         let thread = thread::spawn(move || unsafe {
+            SetThreadDesktop(desktop as _);
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let class = wide_string("STATIC");
             let title = wide_string(LIVE_TITLE);
@@ -1738,17 +2059,23 @@ mod tests {
                     let (x, y) = (msg.wParam as i32, msg.lParam as i32);
                     TrackPopupMenu(menu, TPM_LEFTALIGN, x, y, 0, hwnd, ptr::null());
                     DestroyMenu(menu);
+                } else if msg.message == LIVE_SLEEP {
+                    // Unlike a parked thread this one never wakes up without a reason.
+                    woken
+                        .recv_timeout(Duration::from_millis(msg.wParam as _))
+                        .ok();
                 } else {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
             }
         });
-        (rx.recv().unwrap() as HWND, thread)
+        (rx.recv().unwrap() as HWND, thread, wake)
     }
 
-    fn wait(step: &str, done: impl Fn() -> bool) {
-        for _ in 0..60 {
+    /// Waits until `done` says so, for `seconds` at the longest.
+    pub(in crate::server) fn wait(step: &str, seconds: u32, done: impl Fn() -> bool) {
+        for _ in 0..seconds * 20 {
             if done() {
                 return;
             }
@@ -1777,12 +2104,53 @@ mod tests {
             .any(|w| w.id == id && w.title == LIVE_TITLE && w.minimized == minimized)
     }
 
+    /// Takes some five seconds: only then does Windows say that a program does not answer.
+    #[test]
+    fn a_window_is_back_at_once_or_when_its_program_answers_again() {
+        enter_hidden_desktop("RustDesk put back test");
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let (hwnd, thread, wake) = open_live_window();
+            let id = hwnd as usize as u64;
+            // Fits the window; returns what puts it back, and the place it has then.
+            let fit = || {
+                let mut kept = Win32.placement(id).unwrap();
+                // A window snapped to a side of the screen is not where its placement says.
+                kept.outer.right -= 100;
+                let place = Rect::from(kept.outer);
+                Win32.fit(id, (400, 300));
+                (kept, place)
+            };
+
+            let (kept, place) = fit();
+            Win32.put_back(id, kept);
+            assert_eq!(outer_rect(hwnd), place, "its program answers");
+
+            let (kept, place) = fit();
+            // Out of sight, as behind the stand-in that Windows may show.
+            ShowWindow(hwnd, SW_HIDE);
+            PostMessageW(hwnd, LIVE_SLEEP, 20_000, 0);
+            wait("does not answer", 10, || IsHungAppWindow(hwnd) != FALSE);
+            let start = Instant::now();
+            Win32.put_back(id, kept);
+            let waited = start.elapsed();
+            assert!(waited < Duration::from_millis(500), "waited {waited:?}");
+            assert_ne!(outer_rect(hwnd), place, "it answers already");
+            wake.send(()).unwrap();
+            wait("shown in its place", 5, || {
+                IsWindowVisible(hwnd) != FALSE && outer_rect(hwnd) == place
+            });
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            thread.join().unwrap();
+        }
+    }
+
     #[test]
     #[ignore = "opens a window on the desktop and moves it"]
     fn window_view_live() {
         unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let (hwnd, thread) = open_live_window();
+            let (hwnd, thread, _wake) = open_live_window();
             let id = hwnd as usize as u64;
             let main_display = DisplayInfo {
                 width: GetSystemMetrics(SM_CXSCREEN),
@@ -1796,10 +2164,13 @@ mod tests {
             scene.expect("listed", list(), |m| lists(m, id, false));
             let outer = outer_rect(hwnd);
             let frame = visible_frame(hwnd);
-            scene.expect("followed", Some(focus(id, 0, 0)), |m| {
-                *m == at(id, 0, frame)
-            });
-            wait("in front", || GetForegroundWindow() == hwnd);
+            let dpi = GetDpiForWindow(hwnd) as i32;
+            // It has no menu bar, so its client area starts where the title bar ends.
+            let mut client = POINT { x: 0, y: 0 };
+            ClientToScreen(hwnd, &mut client);
+            let alone = at_with(id, 0, frame, client.y - frame.top, dpi);
+            scene.expect("followed", Some(focus(id, 0, 0)), |m| *m == alone);
+            wait("in front", 3, || GetForegroundWindow() == hwnd);
 
             // A context menu at the lower right corner lies outside of the window.
             PostMessageW(hwnd, LIVE_MENU, frame.right as _, frame.bottom as _);
@@ -1811,7 +2182,7 @@ mod tests {
                 })
             });
             PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
-            scene.expect("without the menu", None, |m| *m == at(id, 0, frame));
+            scene.expect("without the menu", None, |m| *m == alone);
 
             let combo = GetWindow(hwnd, GW_CHILD);
             SendMessageW(combo, CB_SHOWDROPDOWN, TRUE as _, 0);
@@ -1822,17 +2193,14 @@ mod tests {
                 })
             });
             SendMessageW(combo, CB_SHOWDROPDOWN, FALSE as _, 0);
-            scene.expect("without the list", None, |m| *m == at(id, 0, frame));
+            scene.expect("without the list", None, |m| *m == alone);
 
-            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let (mut dpi, mut dpi_y) = (0, 0);
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
-            let fitted = (400 * dpi as i32 / 96, 300 * dpi as i32 / 96);
+            let fitted = (400 * dpi / 96, 300 * dpi / 96);
             let is_fitted = |m: &misc::Union| told(m).map(Rect::size) == Some(fitted);
             scene.expect("fitted", Some(focus(id, 400, 300)), is_fitted);
             assert_eq!(visible_frame(hwnd).size(), fitted);
             scene.pass(&release);
-            wait("back in its place", || outer_rect(hwnd) == outer);
+            wait("back in its place", 3, || outer_rect(hwnd) == outer);
 
             ShowWindow(hwnd, SW_MAXIMIZE);
             scene.expect(
@@ -1842,7 +2210,42 @@ mod tests {
             );
             assert_eq!(IsZoomed(hwnd), FALSE);
             scene.pass(&release);
-            wait("maximized again", || IsZoomed(hwnd) != FALSE);
+            wait("maximized again", 3, || IsZoomed(hwnd) != FALSE);
+
+            // The last connection of this PC ends, first with the maximized window.
+            scene.expect(
+                "fitted from maximized once more",
+                Some(focus(id, 400, 300)),
+                is_fitted,
+            );
+            service::Reset::reset(&mut scene.view);
+            wait("maximized at the end of the last connection", 3, || {
+                IsZoomed(hwnd) != FALSE
+            });
+            ShowWindow(hwnd, SW_RESTORE);
+            scene.expect("fitted once more", Some(focus(id, 400, 300)), is_fitted);
+            service::Reset::reset(&mut scene.view);
+            wait("in its place at the end of the last connection", 3, || {
+                outer_rect(hwnd) == outer
+            });
+
+            // The view ends while the program of the window does not answer.
+            scene.expect(
+                "fitted before its program stops answering",
+                Some(focus(id, 400, 300)),
+                is_fitted,
+            );
+            PostMessageW(hwnd, LIVE_SLEEP, 9000, 0);
+            wait("its program does not answer", 8, || {
+                IsHungAppWindow(hwnd) != FALSE
+            });
+            let start = Instant::now();
+            scene.pass(&release);
+            let waited = start.elapsed();
+            assert!(waited < Duration::from_millis(500), "waited {waited:?}");
+            wait("back once its program answers again", 6, || {
+                IsWindowVisible(hwnd) != FALSE && outer_rect(hwnd) == outer
+            });
 
             ShowWindow(hwnd, SW_MINIMIZE);
             scene.expect("listed as minimized", list(), |m| lists(m, id, true));

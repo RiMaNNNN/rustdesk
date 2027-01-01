@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/pin_by_fingerprint.dart';
+import 'package:flutter_hbb/common/preset_keys.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
@@ -372,6 +374,29 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
       ),
     );
   }
+  // pinByFingerprint
+  if (isDefaultConn &&
+      ffiModel.isPeerWindows &&
+      ffiModel.keyboard &&
+      !ffiModel.viewOnly &&
+      ffi.pinByFingerprint.isUsable) {
+    v.add(
+      TTextMenu(
+          child: Text(translate('Type PIN with fingerprint')),
+          onPressed: ffi.pinByFingerprint.typePin),
+    );
+    v.add(
+      TTextMenu(
+          child: Text(translate('PIN for fingerprint...')),
+          onPressed: () async {
+            await showPinDialog(
+                ffi.dialogManager, ffi.pinByFingerprint, translate,
+                enableKeyboard: () =>
+                    ffi.invokeMethod("enable_soft_keyboard", true));
+            await ffi.invokeMethod("enable_soft_keyboard", false);
+          }),
+    );
+  }
   // paste
   if (isDefaultConn &&
       pi.platform != kPeerPlatformAndroid &&
@@ -507,8 +532,28 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   if (isDefaultConn && (isDesktop || isWebDesktop)) {
     v.add(TTextMenu(child: Offstage(), onPressed: () {}, divider: true));
   }
+  // presetKeystrokes, which have Ctrl + Alt + Del among them
+  if (isDefaultConn && isMobile && !ffiModel.viewOnly && ffiModel.keyboard) {
+    v.add(
+      TTextMenu(
+          child: Text(translate('Send preset keystrokes')),
+          onPressed: () => showPresetKeysSheet(
+              context,
+              ffi.inputModel,
+              SavedKeystrokes(
+                  bind.mainGetLocalOption(key: kOptionPresetKeystrokes),
+                  (text) => bind.mainSetLocalOption(
+                      key: kOptionPresetKeystrokes, value: text)),
+              translate,
+              sendCtrlAltDel:
+                  pi.platform == kPeerPlatformLinux || pi.sasEnabled
+                      ? () => bind.sessionCtrlAltDel(sessionId: sessionId)
+                      : null)),
+    );
+  }
   // ctrlAltDel
   if (isDefaultConn &&
+      !isMobile &&
       !ffiModel.viewOnly &&
       ffiModel.keyboard &&
       (pi.platform == kPeerPlatformLinux || pi.sasEnabled)) {

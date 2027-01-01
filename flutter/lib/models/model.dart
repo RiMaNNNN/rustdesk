@@ -11,6 +11,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
+import 'package:flutter_hbb/common/pin_by_fingerprint.dart';
 import 'package:flutter_hbb/common/window_view.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
@@ -474,6 +475,8 @@ class FfiModel with ChangeNotifier {
         parent.target?.windowView.onList(evt);
       } else if (name == 'window_rect') {
         _handleWindowRect(evt);
+      } else if (name == 'sign_in_prompt') {
+        parent.target?.pinByFingerprint.onReport(evt);
       } else {
         debugPrint('Event is not handled in the fixed branch: $name');
       }
@@ -487,17 +490,14 @@ class FfiModel with ChangeNotifier {
       showToast(translate('The window view has ended'));
       return;
     }
+    // After a reconnect the window goes before the monitor that was chosen last.
+    _cancelPendingMonitorRestore();
     final display = ffi.windowView.display;
     if (display != _pi.currentDisplay && _pi.getDisplayRect(display) != null) {
       openMonitorInTheSameTab(display, ffi, _pi,
           updateCursorPos: false, recordSelection: false);
     }
     ffi.canvasModel.showWindow();
-    // The window may be on a display that is not known here, and the pointer of a session
-    // that only watches is not its own.
-    if (windowRect != null && keyboard && !viewOnly) {
-      ffi.cursorModel.moveIntoBounds();
-    }
   }
 
   /// Whether the session offers the view of one window. The PC has to support it, and
@@ -515,6 +515,18 @@ class FfiModel with ChangeNotifier {
     if (display == null) return null;
     final window = parent.target?.windowView.rect;
     return window == null ? null : windowOnDisplay(window, display);
+  }
+
+  /// The part of [windowRect] that the canvas zooms onto: all but the strip with the
+  /// title bar, while that is hidden. The strip lies just above the view then, where
+  /// it can be moved into view and tapped.
+  Rect? get windowContentRect {
+    final display = _pi.getDisplayRect(_pi.currentDisplay);
+    final view = parent.target?.windowView;
+    final window = view?.rect;
+    return window == null || display == null
+        ? null
+        : contentOnDisplay(window, display, view!.hiddenStrip);
   }
 
   _handleScreenshot(
@@ -1390,9 +1402,9 @@ class FfiModel with ChangeNotifier {
 
     parent.target?.dialogManager.dismissAll();
     // The PC lets go of the window when a connection is lost.
-    if (parent.target?.windowView.end() == true) {
-      showToast(translate('The window view has ended'));
-    }
+    final windowEnded = parent.target?.windowView.end() == true;
+    // The PC reports anew to each connection what Windows asks for, right after this.
+    parent.target?.pinByFingerprint.clear();
     _pi.version = evt['version'];
     // Note: Relative mouse mode is NOT auto-enabled on connect.
     // Users must manually enable it via toolbar or keyboard shortcut (Ctrl+Alt+Shift+M).
@@ -1538,6 +1550,14 @@ class FfiModel with ChangeNotifier {
 
     if (!isCache) {
       tryUseAllMyDisplaysForTheRemoteSession(peerId);
+    }
+
+    // What the PC supports and what this session may do is known from here on.
+    final windowComesBack = connType == ConnType.defaultConn &&
+        offersWindows &&
+        await parent.target?.windowView.reopen() == true;
+    if (windowEnded && !windowComesBack) {
+      showToast(translate('The window view has ended'));
     }
   }
 
@@ -2317,6 +2337,9 @@ class CanvasModel with ChangeNotifier {
   // after showing the soft keyboard.
   bool isMobileCanvasChanged = false;
 
+  // The height that the keys row takes at the bottom of the screen, 0 while there is no row.
+  double keysRowHeight = 0;
+
   final ScrollController _horizontal = ScrollController();
   final ScrollController _vertical = ScrollController();
 
@@ -2392,6 +2415,11 @@ class CanvasModel with ChangeNotifier {
             (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas
                     ?.bottom ??
                 0);
+      }
+      // The soft keyboard covers the keys row.
+      if (!withKeyboard ||
+          parent.target?.cursorModel.lastKeyboardIsVisible != true) {
+        h = h - keysRowHeight;
       }
       // Orientation-specific handling:
       //  - Portrait: additionally subtract top padding (e.g. status bar / notch)
@@ -2499,18 +2527,26 @@ class CanvasModel with ChangeNotifier {
     }
   }
 
-  /// Zooms the canvas onto the followed window, if there is one, and asks for that
-  /// window again when the view has got another shape.
+  /// Zooms the canvas onto the followed window, if there is one on the shown display,
+  /// brings the pointer into that window, and asks for the window again when the view
+  /// has got another shape.
   void showWindow() {
-    final window = parent.target?.ffiModel.windowRect;
-    if (window == null) return;
+    final ffi = parent.target;
+    final window = ffi?.ffiModel.windowContentRect;
+    if (ffi == null || window == null) return;
     updateSize();
     // The soft keyboard and its key tools may leave nothing of a low view.
     if (!size.isEmpty) {
-      final canvas = canvasForWindow(window, size);
+      // A window that is too low for the view would show its hidden title bar above.
+      final canvas = canvasForWindow(window, size,
+          atTop: window != ffi.ffiModel.windowRect);
       update(canvas.x, canvas.y, canvas.scale);
     }
-    parent.target?.windowView.onViewResized();
+    // The pointer of a session that only watches is not its own.
+    if (ffi.ffiModel.keyboard && !ffi.ffiModel.viewOnly) {
+      ffi.cursorModel.moveIntoBounds();
+    }
+    ffi.windowView.onViewResized();
   }
 
   /// Shows the whole screen in its view style again after the view of a window.
@@ -3386,16 +3422,20 @@ class CursorModel with ChangeNotifier {
           ?.translate(_displayOriginX, _displayOriginY) ??
       parent.target?.ffiModel.rect;
 
-  /// Puts a pointer that lies outside its bounds at the nearest point inside them, here
-  /// and on the PC: in the mouse mode a tap clicks where the pointer is.
+  /// Puts a pointer that lies outside its bounds at the nearest point inside them that is
+  /// in view, here and on the PC: in the mouse mode a tap clicks where the pointer is.
   ///
   /// The edges count as inside, as they do for a drag. Else a window that is sized by
-  /// its right or bottom edge would pull the pointer back, and shrink by itself.
+  /// its right or bottom edge would pull the pointer back, and shrink by itself. A title
+  /// bar that is hidden is inside too, so a pointer that is on it stays there.
   void moveIntoBounds() {
     final bounds = _pointerBounds;
     if (bounds == null || isPointInRect(offset, bounds)) return;
-    _x = _x.clamp(bounds.left, bounds.right);
-    _y = _y.clamp(bounds.top, bounds.bottom);
+    final inView = parent.target?.ffiModel.windowContentRect
+            ?.translate(_displayOriginX, _displayOriginY) ??
+        bounds;
+    _x = _x.clamp(inView.left, inView.right);
+    _y = _y.clamp(inView.top, inView.bottom);
     parent.target?.inputModel.moveMouse(_x, _y);
     notifyListeners();
   }
@@ -4154,6 +4194,7 @@ class FFI {
   late final CmFileModel cmFileModel; // cm
   late final TextureModel textureModel; //session
   late final WindowView windowView; // session
+  late final PinByFingerprint pinByFingerprint; // session
   late final Peers recentPeersModel; // global
   late final Peers favoritePeersModel; // global
   late final Peers lanPeersModel; // global
@@ -4189,8 +4230,31 @@ class FFI {
         getOption: (key) => bind.mainGetLocalOption(key: key),
         setOption: (key, value) =>
             bind.mainSetLocalOption(key: key, value: value),
+        getPeerOption: (key) =>
+            bind.sessionGetPeerOption(sessionId: sessionId, name: key),
+        setPeerOption: (key, value) => bind.sessionPeerOption(
+            sessionId: sessionId, name: key, value: value),
         viewSize: () => canvasModel.getSize(withKeyboard: false),
         onEnded: canvasModel.showWholeScreen);
+    pinByFingerprint = PinByFingerprint(
+        pcId: () => id,
+        pcName: () => ffiModel.pi.hostname,
+        mayType: () => ffiModel.keyboard && !ffiModel.viewOnly,
+        send: (key, value) =>
+            bind.sessionSetCommon(sessionId: sessionId, key: key, value: value),
+        typeText: (text) =>
+            bind.sessionInputString(sessionId: sessionId, value: text),
+        pressEnter: () => inputModel.inputKey('VK_ENTER'),
+        signIn: (pin) =>
+            bind.sessionInputOsPassword(sessionId: sessionId, value: pin),
+        callPhone: invokeMethodWithResult<Object>,
+        getOption: (key) => bind.mainGetLocalOption(key: key),
+        setOption: (key, value) =>
+            bind.mainSetLocalOption(key: key, value: value),
+        // Long enough for the longest text, 18 words. Sensible: 4 to 8 seconds.
+        showMessage: (text) =>
+            showToast(text, timeout: const Duration(seconds: 5)),
+        translate: translate);
     recentPeersModel = Peers(
         name: PeersModelName.recent,
         loadEvent: LoadEvent.recent,
@@ -4505,6 +4569,7 @@ class FFI {
     ffiModel.clear();
     canvasModel.clear();
     windowView.clear();
+    pinByFingerprint.clear();
     inputModel.resetModifiers();
     // Dispose relative mouse mode resources to ensure cursor is restored
     inputModel.disposeRelativeMouseMode();

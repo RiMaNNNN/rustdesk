@@ -79,6 +79,8 @@ pub mod display_service;
 #[cfg(windows)]
 pub mod portable_service;
 mod service;
+#[cfg(windows)]
+mod sign_in_prompt;
 mod video_qos;
 pub mod video_service;
 #[cfg(windows)]
@@ -167,6 +169,8 @@ pub fn new() -> ServerPtr {
     }
     #[cfg(windows)]
     server.add_service(Box::new(window_service::new()));
+    #[cfg(windows)]
+    server.add_service(Box::new(sign_in_prompt::new()));
     #[cfg(all(target_os = "windows", feature = "flutter"))]
     {
         match printer_service::init(&crate::get_app_name()) {

@@ -647,6 +647,22 @@ class MainActivity : FlutterActivity() {
                 "on_voice_call_closed" -> {
                     onVoiceCallClosed()
                 }
+                "can_use_pin_vault" -> result.success(PinVault(this).isUsable())
+                "has_pin" -> result.success(PinVault(this).has(call.arguments as String))
+                "forget_pin" -> {
+                    PinVault(this).forget(call.arguments as String)
+                    result.success(true)
+                }
+                "store_pin" -> PinVault(this).store(
+                    call.arguments as Map<*, *>,
+                    { result.success(true) },
+                    { reason -> result.error(reason, null, null) }
+                )
+                "read_pin" -> PinVault(this).read(
+                    call.arguments as Map<*, *>,
+                    { pin -> result.success(pin) },
+                    { reason -> result.error(reason, null, null) }
+                )
                 else -> {
                     result.error("-1", "No such method", null)
                 }

@@ -6,6 +6,7 @@ void main() {
     test('label names the base version and says the updater is off', () {
       expect(kPatchedBuildLabel, contains('1.5.0'));
       expect(kPatchedBuildLabel, contains('Dec 2026'));
+      expect(kPatchedBuildLabel, contains('Jan 2027'));
       expect(kPatchedBuildLabel, contains('updater disabled'));
     });
 
@@ -179,6 +180,14 @@ void main() {
         expect(step, contains('Settings, About'));
         expect(step, contains('"Trust" only if the two are equal'));
       }
+    });
+
+    test('the fingerprint is described as the whole key', () {
+      final text = kMeshnetGuideDesign
+          .singleWhere((paragraph) => paragraph.contains('fingerprint'));
+      expect(text, contains('the whole key'));
+      expect(text, contains('64 hexadecimal digits in 16 groups'));
+      expect(text, isNot(contains('short form')));
     });
 
     test('troubleshooting covers every message that ends or stops a session',

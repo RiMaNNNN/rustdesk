@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/patched_build.dart';
+import 'package:flutter_hbb/common/voice_call_mic.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -436,6 +437,7 @@ class _GeneralState extends State<_General> {
         _Card(title: 'Language', children: [language()]),
         if (!isWeb) hwcodec(),
         if (!isWeb) audio(context),
+        if (isWindows && !bind.isOutgoingOnly()) voiceCallMic(),
         if (!isWeb) record(context),
         if (!isWeb) WaylandCard(),
         other()
@@ -755,6 +757,20 @@ class _GeneralState extends State<_General> {
     }
 
     return AudioInput(builder: builder, isCm: false, isVoiceCall: false);
+  }
+
+  Widget voiceCallMic() {
+    return futureBuilder(
+      future: bind.mainGetCommon(key: 'sound-outputs'),
+      hasData: (outputs) => _Card(title: 'Voice call as microphone', children: [
+        VoiceCallMicSettings(
+          outputs: outputs,
+          getOption: (key) => bind.mainGetOptionSync(key: key),
+          setOption: (key, value) => bind.mainSetOption(key: key, value: value),
+          translate: translate,
+        )
+      ]),
+    );
   }
 
   Widget record(BuildContext context) {

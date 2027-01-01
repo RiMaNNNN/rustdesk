@@ -2718,6 +2718,11 @@ pub fn main_get_common(key: String) -> String {
         return ui_interface::is_permanent_password_set().to_string();
     } else if key == "local-permanent-password-set" {
         return ui_interface::is_local_permanent_password_set().to_string();
+    } else if key == "sound-outputs" {
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux")))]
+        return serde_json::to_string(&crate::client::get_sound_outputs()).unwrap_or_default();
+        #[cfg(any(target_os = "android", target_os = "ios", target_os = "linux"))]
+        return "[]".to_owned();
     } else {
         if key.starts_with("download-data-") {
             let id = key.replace("download-data-", "");

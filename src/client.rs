@@ -102,6 +102,9 @@ mod audio_state_tests;
 pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
+#[cfg(all(test, not(target_os = "linux")))]
+#[path = "client/tests/output_device_tests.rs"]
+mod output_device_tests;
 pub mod screenshot;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
@@ -2462,11 +2465,11 @@ impl AudioHandler {
     /// Start the audio playback.
     #[cfg(not(target_os = "linux"))]
     fn start_audio(&mut self, format0: AudioFormat) -> ResultType<()> {
-        let device = AUDIO_HOST
-            .default_output_device()
+        let device = find_output_device(&OUTPUT_DEVICE_NAME.get()(), output_devices)
+            .or_else(|| AUDIO_HOST.default_output_device())
             .with_context(|| "Failed to get default output device")?;
         log::info!(
-            "Using default output device: \"{}\"",
+            "Using output device: \"{}\"",
             device.name().unwrap_or("".to_owned())
         );
         let config = device.default_output_config().map_err(|e| anyhow!(e))?;
@@ -4238,11 +4241,68 @@ pub fn start_video_thread<F, T>(
     });
 }
 
+#[cfg(not(target_os = "linux"))]
+thread_local! {
+    /// Gives an audio thread the name of its playback device, each time the playback starts. An
+    /// empty name stands for the default device. It is not a part of the [`AudioHandler`], which
+    /// every start of the playback resets.
+    static OUTPUT_DEVICE_NAME: std::cell::Cell<fn() -> String> =
+        const { std::cell::Cell::new(String::new) };
+}
+
+/// Returns the playback devices of this computer with their names.
+#[cfg(not(target_os = "linux"))]
+fn output_devices() -> Vec<(String, Device)> {
+    match AUDIO_HOST.output_devices() {
+        Ok(devices) => devices
+            .filter_map(|device| Some((device.name().ok()?, device)))
+            .collect(),
+        Err(error) => {
+            log::error!("Failed to list the playback devices: {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// Returns the names of the playback devices of this computer.
+#[cfg(feature = "flutter")]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux")))]
+pub fn get_sound_outputs() -> Vec<String> {
+    // A thread of its own, so that the COM state of the calling thread stays as it is.
+    std::thread::spawn(|| output_devices().into_iter().map(|(name, _)| name).collect())
+        .join()
+        .unwrap_or_default()
+}
+
+/// Returns the playback device that is called exactly `wanted`, or `None` for the default one:
+/// when `wanted` is empty, and when there is no such device, which the log notes. `devices` lists
+/// the playback devices with their names; it is not called for an empty `wanted`.
+#[cfg(not(target_os = "linux"))]
+fn find_output_device<D>(wanted: &str, devices: impl FnOnce() -> Vec<(String, D)>) -> Option<D> {
+    if wanted.is_empty() {
+        return None;
+    }
+    let found = devices().into_iter().find(|(name, _)| name == wanted);
+    if found.is_none() {
+        log::warn!("No playback device is called \"{wanted}\": using the default one");
+    }
+    found.map(|(_, device)| device)
+}
+
 /// Start an audio thread
 /// Return a audio [`MediaSender`]
 pub fn start_audio_thread() -> MediaSender {
+    start_audio_thread_on(String::new)
+}
+
+/// Starts an audio thread that plays on the device whose name `_output` gives, each time the
+/// playback starts. An empty name stands for the default device, which Linux always takes.
+/// Returns the [`MediaSender`] of the thread.
+pub fn start_audio_thread_on(_output: fn() -> String) -> MediaSender {
     let (audio_sender, audio_receiver) = mpsc::channel::<MediaData>();
     std::thread::spawn(move || {
+        #[cfg(not(target_os = "linux"))]
+        OUTPUT_DEVICE_NAME.set(_output);
         let mut audio_handler = AudioHandler::default();
         loop {
             #[cfg(target_os = "windows")]

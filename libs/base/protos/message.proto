@@ -868,7 +868,10 @@ message WindowRequest {
 // window and its menus and dialogs, or the whole display while the lock screen or a consent prompt
 // covers the desktop. `display` is the index of the display that holds the centre. `closed` ends
 // the view: the window is gone, another connection follows a window now, or the PC refused a focus,
-// and then `id` is the window that was asked for.
+// and then `id` is the window that was asked for. `title_bar` is the height of the window's standard
+// title bar, from the top of its visible frame; 0 when it has none, when its program draws its own,
+// and while the desktop is covered. `dpi` is the density of the window's monitor, 96 at a scale of
+// 100 %.
 message WindowRect {
   uint64 id = 1;
   int32 display = 2;
@@ -877,6 +880,35 @@ message WindowRect {
   int32 width = 5;
   int32 height = 6;
   bool closed = 7;
+  int32 title_bar = 8;
+  int32 dpi = 9;
+}
+
+// A sign-in that Windows asks for on the controlled PC. The controller answers it with keystrokes,
+// as a person at that PC does: no message here carries a PIN or a password.
+
+// Controller to controlled: bring the box "Windows Security" to the entry of the PIN and tell how
+// things are then, with a `SignInPrompt`. Without that box the PC only answers.
+message SignInPinRequest {}
+
+// Controlled to controller: to a new connection, at every change, and as the answer to a
+// `SignInPinRequest`. `kind` is `SignIn` while the session is locked and `Security` while the box
+// "Windows Security" is open in it. `pin_ready`: that box is the front window, its chosen sign-in
+// option is one of Windows Hello, and the keyboard focus is on its password field, so what is typed
+// goes into the field for the PIN; always false for the other kinds, as nothing is known about the
+// field of the lock screen.
+// `answer`: this was read after the PC had carried out the request of this connection.
+// A report names no prompt. When another prompt comes in the place of the one before (the other kind,
+// or another box), a report with the kind `None` is sent first, so that a controller can tell them apart.
+message SignInPrompt {
+  enum Kind {
+    None = 0;
+    SignIn = 1;
+    Security = 2;
+  }
+  Kind kind = 1;
+  bool pin_ready = 2;
+  bool answer = 3;
 }
 
 message Misc {
@@ -925,6 +957,8 @@ message Misc {
     WindowRequest window_request = 1001;
     WindowList window_list = 1002;
     WindowRect window_rect = 1003;
+    SignInPinRequest sign_in_pin_request = 1004;
+    SignInPrompt sign_in_prompt = 1005;
   }
 }
 

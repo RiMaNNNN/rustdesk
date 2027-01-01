@@ -660,7 +660,7 @@ impl FlutterHandler {
         [("windows", json!(windows))]
     }
 
-    fn window_rect_event(rect: &WindowRect) -> [(&'static str, serde_json::Value); 7] {
+    fn window_rect_event(rect: &WindowRect) -> [(&'static str, serde_json::Value); 9] {
         [
             ("id", json!(rect.id.to_string())),
             ("display", json!(rect.display)),
@@ -669,6 +669,21 @@ impl FlutterHandler {
             ("width", json!(rect.width)),
             ("height", json!(rect.height)),
             ("closed", json!(rect.closed)),
+            ("title_bar", json!(rect.title_bar)),
+            ("dpi", json!(rect.dpi)),
+        ]
+    }
+
+    fn sign_in_prompt_event(prompt: &SignInPrompt) -> [(&'static str, serde_json::Value); 3] {
+        let kind = match prompt.kind.enum_value_or_default() {
+            sign_in_prompt::Kind::None => "none",
+            sign_in_prompt::Kind::SignIn => "sign_in",
+            sign_in_prompt::Kind::Security => "security",
+        };
+        [
+            ("kind", json!(kind)),
+            ("pin_ready", json!(prompt.pin_ready)),
+            ("answer", json!(prompt.answer)),
         ]
     }
 
@@ -1206,6 +1221,10 @@ impl InvokeUiSession for FlutterHandler {
 
     fn set_window_rect(&self, rect: &WindowRect) {
         self.push_event("window_rect", &Self::window_rect_event(rect), &[]);
+    }
+
+    fn set_sign_in_prompt(&self, prompt: &SignInPrompt) {
+        self.push_event("sign_in_prompt", &Self::sign_in_prompt_event(prompt), &[]);
     }
 }
 
@@ -2474,6 +2493,8 @@ mod window_view_tests {
             width: 616,
             height: 1024,
             closed: true,
+            title_bar: 47,
+            dpi: 144,
             ..Default::default()
         };
         assert_eq!(
@@ -2486,7 +2507,43 @@ mod window_view_tests {
                 ("width", json!(616)),
                 ("height", json!(1024)),
                 ("closed", json!(true)),
+                ("title_bar", json!(47)),
+                ("dpi", json!(144)),
             ])
         );
+    }
+}
+
+#[cfg(test)]
+mod sign_in_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn a_sign_in_prompt_goes_to_the_ui_with_the_name_of_its_kind() {
+        use hbb_common::protobuf::EnumOrUnknown;
+        use sign_in_prompt::Kind;
+        let cases = [
+            (Kind::None.into(), false, false, "none"),
+            (Kind::SignIn.into(), false, true, "sign_in"),
+            (Kind::Security.into(), true, false, "security"),
+            // Of a peer with a kind that this build does not know.
+            (EnumOrUnknown::from_i32(9), false, false, "none"),
+        ];
+        for (kind, pin_ready, answer, name) in cases {
+            let prompt = SignInPrompt {
+                kind,
+                pin_ready,
+                answer,
+                ..Default::default()
+            };
+            assert_eq!(
+                HashMap::from(FlutterHandler::sign_in_prompt_event(&prompt)),
+                HashMap::from([
+                    ("kind", json!(name)),
+                    ("pin_ready", json!(pin_ready)),
+                    ("answer", json!(answer)),
+                ])
+            );
+        }
     }
 }

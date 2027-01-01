@@ -1436,19 +1436,20 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::TrustDirectKey(trusted));
     }
 
-    /// Ask the peer for the list of its open windows, for the view of one of them, or for the end
-    /// of that view.
+    /// Ask the peer for the list of its open windows, for the view of one of them, for the end of
+    /// that view, or for the entry of the PIN in the sign-in prompt that is open there.
     ///
     /// # Arguments
     ///
-    /// * `key` - `window-list`, `window-focus` or `window-release`. Any other key sends nothing.
+    /// * `key` - `window-list`, `window-focus`, `window-release` or `sign-in-pin`. Any other key
+    ///   sends nothing.
     /// * `value` - `{id},{fit_width},{fit_height}` for `window-focus`, the fields of `WindowFocus`:
     ///   a value that does not parse as these three numbers sends nothing. Ignored for the other
-    ///   keys.
+    ///   keys; a PIN is never part of a request.
     pub fn request_window_view(&self, key: &str, value: &str) {
-        let mut request = WindowRequest::new();
+        let mut misc = Misc::new();
         match key {
-            "window-list" => request.set_list(true),
+            "window-list" => misc.mut_window_request().set_list(true),
             "window-focus" => {
                 let fields: Vec<&str> = value.split(',').collect();
                 let [id, fit_width, fit_height] = fields[..] else {
@@ -1459,18 +1460,17 @@ impl<T: InvokeUiSession> Session<T> {
                 else {
                     return;
                 };
-                request.set_focus(WindowFocus {
+                misc.mut_window_request().set_focus(WindowFocus {
                     id,
                     fit_width,
                     fit_height,
                     ..Default::default()
                 });
             }
-            "window-release" => request.set_release(true),
+            "window-release" => misc.mut_window_request().set_release(true),
+            "sign-in-pin" => misc.set_sign_in_pin_request(SignInPinRequest::new()),
             _ => return,
         }
-        let mut misc = Misc::new();
-        misc.set_window_request(request);
         let mut msg = Message::new();
         msg.set_misc(misc);
         self.send(Data::Message(msg));
@@ -1817,6 +1817,13 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     ///
     /// * `_rect` - Where the window is now, or the end of its view.
     fn set_window_rect(&self, _rect: &WindowRect) {}
+    /// Show whether the peer asks for a sign-in: told at every change, and as the answer to
+    /// `sign-in-pin`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_prompt` - What the peer asks for, and whether the PIN can be typed now.
+    fn set_sign_in_prompt(&self, _prompt: &SignInPrompt) {}
 }
 
 impl<T: InvokeUiSession> Deref for Session<T> {
@@ -2156,13 +2163,21 @@ mod window_view_tests {
     use super::*;
     use base::message_proto::window_request::Union;
 
-    fn requested(key: &str, value: &str) -> Option<Union> {
+    /// What a key sends; `None` when it sends no message, not even an empty one.
+    fn sent(key: &str, value: &str) -> Option<misc::Union> {
         let session = Session::<crate::flutter::FlutterHandler>::default();
         let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
         *session.sender.write().unwrap() = Some(sender);
         session.request_window_view(key, value);
         match receiver.try_recv() {
-            Ok(Data::Message(msg)) => msg.misc().window_request().union.clone(),
+            Ok(Data::Message(msg)) => Some(msg.misc().union.clone().unwrap()),
+            _ => None,
+        }
+    }
+
+    fn requested(key: &str, value: &str) -> Option<Union> {
+        match sent(key, value) {
+            Some(misc::Union::WindowRequest(request)) => request.union,
             _ => None,
         }
     }
@@ -2187,6 +2202,14 @@ mod window_view_tests {
     }
 
     #[test]
+    fn the_entry_of_the_pin_is_asked_for_without_any_value() {
+        let request = misc::Union::SignInPinRequest(SignInPinRequest::new());
+        for value in ["", "1234"] {
+            assert_eq!(sent("sign-in-pin", value), Some(request.clone()));
+        }
+    }
+
+    #[test]
     fn any_other_key_and_a_malformed_focus_send_nothing() {
         for (key, value) in [
             ("some-other-key", "Y"),
@@ -2195,7 +2218,7 @@ mod window_view_tests {
             ("window-focus", "7,576,1024,1"),
             ("window-focus", "7,wide,1024"),
         ] {
-            assert_eq!(requested(key, value), None, "{key} {value}");
+            assert_eq!(sent(key, value), None, "{key} {value}");
         }
     }
 }

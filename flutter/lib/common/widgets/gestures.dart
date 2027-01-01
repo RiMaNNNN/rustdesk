@@ -240,9 +240,16 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
 
   @override
   void addAllowedPointer(PointerDownEvent event) {
+    if (_secondTap != null) {
+      // A tap and two fingers are no "tap, then hold and drag". A drag that is
+      // under way keeps its finger, and ends with it.
+      if (!_isStart) _reset();
+      return;
+    }
     if (_firstTap != null) {
       if (!_firstTap!.isWithinGlobalTolerance(event, kDoubleTapSlop)) {
-        // Ignore out-of-bounds second taps.
+        // Ignore out-of-bounds second taps. They end the wait for a second one.
+        _reset();
         return;
       } else if (!_firstTap!.hasElapsedMinTime() ||
           !_firstTap!.hasSameButton(event)) {

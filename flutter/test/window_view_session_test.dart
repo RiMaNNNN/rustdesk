@@ -58,9 +58,15 @@ class _Image extends ChangeNotifier implements ImageModel {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+const PeerWindow _holiday =
+    (id: '7', title: 'Holiday', app: 'mspaint', minimized: false);
+
 /// A session of a phone without its core, the models wired as in [FFI].
 class _FFI extends Fake implements FFI {
   final sent = <(String, String)>[];
+
+  /// The options of the phone. The title bar of a window is in view.
+  final options = {kOptionWindowHideTitleBar: 'N'};
   @override
   final SessionID sessionId = const Uuid().v4obj();
   @override
@@ -76,8 +82,10 @@ class _FFI extends Fake implements FFI {
   @override
   late final WindowView windowView = WindowView(
       send: (key, value) => sent.add((key, value)),
-      getOption: (key) => '',
+      getOption: (key) => options[key] ?? '',
       setOption: (key, value) {},
+      getPeerOption: (key) async => '',
+      setPeerOption: (key, value) {},
       viewSize: () => canvasModel.getSize(withKeyboard: false),
       onEnded: canvasModel.showWholeScreen);
 
@@ -102,8 +110,10 @@ class _FFI extends Fake implements FFI {
         updateCursorPos: false);
   }
 
-  /// The PC tells where the window [id] is.
-  Future<void> rect(Rect rect, {String id = '7', int display = 0}) =>
+  /// The PC tells where the window [id] is. Its program draws its own title bar
+  /// unless there is a [titleBar].
+  Future<void> rect(Rect rect,
+          {String id = '7', int display = 0, int titleBar = 0, int dpi = 96}) =>
       ffiModel.startEventListener(sessionId, 'peer')({
         'name': 'window_rect',
         'id': id,
@@ -113,6 +123,8 @@ class _FFI extends Fake implements FFI {
         'width': rect.width.toInt(),
         'height': rect.height.toInt(),
         'closed': false,
+        'title_bar': titleBar,
+        'dpi': dpi,
       });
 }
 
@@ -144,7 +156,7 @@ void main() {
     expect(session.offersWindows, isFalse);
 
     // The way back to the whole screen stays.
-    ffi.windowView.focus('7');
+    ffi.windowView.focus(_holiday);
     await ffi.rect(window);
     expect(session.offersWindows, isTrue);
   });
@@ -166,7 +178,7 @@ void main() {
       await ffi.rect(window);
       expect(ffi.canvasModel.place, before);
 
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       expect(ffi.canvasModel.place, onWindow);
       expect(ffi.ffiModel.windowRect, window);
@@ -179,14 +191,14 @@ void main() {
     test('counts from the corner of the display and ends at its edges',
         () async {
       ffi.displays(1);
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(const Rect.fromLTWH(-1288, 92, 1296, 736), display: 1);
       expect(ffi.ffiModel.windowRect, const Rect.fromLTWH(0, 0, 1280, 720));
       expect(ffi.canvasModel.place, (0.0, 287.5, 0.3125));
     });
 
     test('shows a display as usual while the window is on another one', () {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       ffi.windowView.onRect({
         'id': '7',
         'display': 1,
@@ -194,7 +206,9 @@ void main() {
         'y': 200,
         'width': 500,
         'height': 400,
-        'closed': false
+        'closed': false,
+        'title_bar': 0,
+        'dpi': 96,
       });
       final before = ffi.canvasModel.place;
       ffi.canvasModel.resetOffset();
@@ -203,7 +217,7 @@ void main() {
     });
 
     test('comes back to the window after a reset, and not before', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       ffi.canvasModel.panX(30);
       expect(ffi.canvasModel.x, -50);
@@ -215,7 +229,7 @@ void main() {
 
     testWidgets('zooms into what the soft keyboard leaves free',
         (tester) async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       ffi.sent.clear();
 
@@ -248,7 +262,7 @@ void main() {
 
     testWidgets('keeps its zoom while the keyboard leaves nothing free',
         (tester) async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       ffi.canvasModel.keyboard = 800;
       ffi.cursorModel.keyHelpToolsVisibilityChanged(null, true);
@@ -258,7 +272,7 @@ void main() {
 
     testWidgets('asks for the window again when the phone is turned',
         (tester) async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       expect(ffi.sent, [('window-focus', '7,500,1000')]);
       ffi.sent.clear();
@@ -271,7 +285,7 @@ void main() {
     });
 
     test('shows the whole screen again at the end of the view', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       ffi.windowView.release();
       expect(ffi.canvasModel.styled, 1);
@@ -281,7 +295,7 @@ void main() {
 
     testWidgets('forgets the zoom of a window that ended under the keyboard',
         (tester) async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       ffi.canvasModel.keyboard = 400;
       ffi.cursorModel.keyHelpToolsVisibilityChanged(null, true);
@@ -294,6 +308,75 @@ void main() {
       expect(ffi.canvasModel.place, (0.0, 0.0, 400 / 1920));
       expect(ffi.canvasModel.size, const Size(400, 800));
     });
+
+    test('gives up the monitor that was to come back for the window', () async {
+      // As after a reconnect, until the first image is there.
+      ffi.ffiModel.pendingMonitorRestore = 1;
+      ffi.windowView.focus(_holiday);
+      await ffi.rect(window, id: '8');
+      expect(ffi.ffiModel.pendingMonitorRestore, 1);
+      await ffi.rect(window);
+      expect(ffi.ffiModel.pendingMonitorRestore, isNull);
+    });
+  });
+
+  group('the canvas with the title bar hidden', () {
+    setUp(() => ffi.options.clear());
+
+    // The title bar has 60 of the 1060 pixels, which are 40 at 96 DPI.
+    const taller = Rect.fromLTWH(100, 0, 500, 1060);
+    const belowTitleBar = (-80.0, -48.0, 0.8);
+
+    test('zooms onto the window below it', () async {
+      ffi.windowView.focus(_holiday);
+      await ffi.rect(taller, titleBar: 60, dpi: 144);
+      expect(ffi.canvasModel.place, belowTitleBar);
+      expect(ffi.sent, [('window-focus', '7,500,1040')]);
+    });
+
+    test('has it above the view of a window that is too low for it', () async {
+      // The display of the PC may not be as high as the phone asks for.
+      ffi.windowView.focus(_holiday);
+      await ffi.rect(const Rect.fromLTWH(100, 0, 500, 860),
+          titleBar: 60, dpi: 144);
+      expect(ffi.canvasModel.place, belowTitleBar);
+    });
+
+    test('has it just above the view, where a touch reaches it', () async {
+      ffi.imageModel.image = await createTestImage(width: 4, height: 4);
+      ffi.windowView.focus(_holiday);
+      await ffi.rect(taller, titleBar: 60, dpi: 144);
+      expect(ffi.ffiModel.windowRect, taller);
+
+      // Three fingers move the picture down by the 48 pixels that the bar takes.
+      ffi.canvasModel.panY(48);
+      ffi.inputModel.moves.clear();
+      expect(await ffi.cursorModel.move(200, 24), isTrue);
+      expect(ffi.inputModel.moves, [const Offset(350, 30)]);
+      ffi.canvasModel.panY(1);
+      expect(await ffi.cursorModel.move(200, 0), isFalse);
+    });
+
+    test('shows a desktop that is covered as it is', () async {
+      ffi.windowView.focus(_holiday);
+      await ffi.rect(const Rect.fromLTWH(0, 0, 1920, 1080), dpi: 144);
+      expect(ffi.canvasModel.place, (0.0, 287.5, 400 / 1920));
+    });
+
+    testWidgets('zooms below it into what the soft keyboard leaves free',
+        (tester) async {
+      ffi.windowView.focus(_holiday);
+      await ffi.rect(taller, titleBar: 60, dpi: 144);
+      ffi.canvasModel.keyboard = 400;
+      ffi.cursorModel.keyHelpToolsVisibilityChanged(null, true);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(ffi.canvasModel.place, (60.0, -24.0, 0.4));
+
+      ffi.canvasModel.keyboard = 0;
+      ffi.cursorModel.keyHelpToolsVisibilityChanged(null, false);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(ffi.canvasModel.place, belowTitleBar);
+    });
   });
 
   group('a touch', () {
@@ -304,7 +387,7 @@ void main() {
     });
 
     test('outside the window does not reach the PC', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       ffi.inputModel.moves.clear();
       for (final x in [100.0, 199.0, 601.0, 700.0]) {
@@ -319,7 +402,7 @@ void main() {
     test('is counted from the corner of the display that the window is on',
         () async {
       ffi.displays(1);
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(const Rect.fromLTWH(-1000, 200, 200, 400), display: 1);
       ffi.inputModel.moves.clear();
       expect(await ffi.cursorModel.move(199, 400), isFalse);
@@ -328,14 +411,14 @@ void main() {
     });
 
     test('reaches the PC again after the view', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       ffi.windowView.release();
       expect(await ffi.cursorModel.move(100, 100), isTrue);
     });
 
     test('that drags something stops at the edge of the window', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       await ffi.cursorModel.move(560, 400);
       ffi.inputModel.moves.clear();
@@ -363,7 +446,7 @@ void main() {
         .updateCursorPosition({'x': '$x', 'y': '$y'}, 'peer');
 
     test('comes into a window that is shown beside it', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       for (final (from, to) in const [
         (Offset(20, 10), Offset(100, 50)),
         (Offset(700, 400), Offset(600, 400)),
@@ -378,8 +461,36 @@ void main() {
       }
     });
 
+    test('comes in below a title bar that is hidden', () async {
+      ffi.options.clear();
+      ffi.windowView.focus(_holiday);
+      await pointer(20, 10);
+      ffi.inputModel.moves.clear();
+      await ffi.rect(const Rect.fromLTWH(100, 0, 500, 1060),
+          titleBar: 60, dpi: 144);
+      expect(ffi.cursorModel.offset, const Offset(100, 60));
+      expect(ffi.inputModel.moves, [const Offset(100, 60)]);
+
+      // One that is on the title bar already stays there.
+      await pointer(300, 10);
+      await ffi.rect(const Rect.fromLTWH(100, 0, 500, 1050),
+          titleBar: 60, dpi: 144);
+      expect(ffi.cursorModel.offset, const Offset(300, 10));
+    });
+
+    test('comes in below it on a display that does not start at the corner',
+        () async {
+      ffi.options.clear();
+      ffi.displays(1);
+      ffi.windowView.focus(_holiday);
+      await pointer(-1200, 110);
+      await ffi.rect(const Rect.fromLTWH(-1000, 200, 500, 400),
+          display: 1, titleBar: 60, dpi: 144);
+      expect(ffi.cursorModel.offset, const Offset(-1000, 260));
+    });
+
     test('stays where it is on a window that is shown', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await pointer(300, 400);
       await ffi.rect(window);
       expect(ffi.cursorModel.offset, const Offset(300, 400));
@@ -387,7 +498,7 @@ void main() {
     });
 
     test('stays on an edge that follows it while the window is sized', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       for (final (at, sized) in const [
         (Offset(640, 400), Rect.fromLTRB(100, 50, 640, 1050)),
         (Offset(300, 900), Rect.fromLTRB(100, 50, 600, 900)),
@@ -400,7 +511,7 @@ void main() {
     });
 
     test('comes along to a window on another display', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await pointer(500, 500);
       // The switch itself needs the core.
       ffi.displays(1);
@@ -409,8 +520,23 @@ void main() {
       expect(ffi.inputModel.moves, [const Offset(-500, 500)]);
     });
 
+    test('comes back from the corner where the first image puts it', () async {
+      ffi.windowView.focus(_holiday);
+      await ffi.rect(window);
+      await pointer(300, 400);
+      ffi.inputModel.moves.clear();
+      ffi.cursorModel.updateDisplayOrigin(0, 0);
+      expect(ffi.cursorModel.offset, const Offset(100, 50));
+      expect(ffi.inputModel.moves, const [Offset.zero, Offset(100, 50)]);
+
+      // The PC would not move it for a session that may only watch.
+      ffi.ffiModel.viewOnly = true;
+      ffi.cursorModel.updateDisplayOrigin(0, 0);
+      expect(ffi.cursorModel.offset, const Offset(1, 1));
+    });
+
     test('stays while the window is on a display that is not known', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await pointer(-500, 300);
       await ffi.rect(const Rect.fromLTWH(2000, 100, 500, 400), display: 2);
       expect(ffi.ffiModel.windowRect, isNull);
@@ -419,7 +545,7 @@ void main() {
     });
 
     test('stays with the PC in a session that may only watch', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await pointer(20, 10);
       ffi.ffiModel.viewOnly = true;
       await ffi.rect(window);
@@ -431,7 +557,7 @@ void main() {
     });
 
     test('stays on the window, and the window stays in the view', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       await ffi.cursorModel.move(200, 400);
       await drag(40, 0, times: 10);
@@ -445,7 +571,7 @@ void main() {
     });
 
     test('comes into the window from wherever it is', () async {
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       // Zoomed out: the view shows the PC from (-150, -450) to (850, 1550).
       ffi.canvasModel.update(60, 180, 0.4);
@@ -462,7 +588,7 @@ void main() {
     test('moves a picture that is larger than the view, up to its edge',
         () async {
       // The window at twice the zoom that fits it.
-      ffi.windowView.focus('7');
+      ffi.windowView.focus(_holiday);
       await ffi.rect(window);
       ffi.canvasModel.update(-160, -80, 1.6);
       await ffi.cursorModel.move(200, 400);
@@ -505,7 +631,7 @@ void main() {
     expect((await painter()).clip, isNull);
     expect(find.byType(CustomPaint), isNot(paints..clipRect()));
 
-    ffi.windowView.focus('7');
+    ffi.windowView.focus(_holiday);
     await ffi.rect(window);
     expect((await painter()).clip, window);
     // The picture starts at (-100, -50) of the scaled canvas.
@@ -515,5 +641,13 @@ void main() {
           ..clipRect(rect: const Rect.fromLTWH(0, 0, 500, 1000))
           ..something((method, arguments) =>
               method == #drawImage && arguments[1] == const Offset(-100, -50)));
+
+    // A hidden title bar is painted too, above the view.
+    ffi.windowView.hideTitleBar = true;
+    const taller = Rect.fromLTWH(100, 0, 500, 1060);
+    await ffi.rect(taller, titleBar: 60, dpi: 144);
+    expect((await painter()).clip, taller);
+    expect(find.byType(CustomPaint),
+        paints..clipRect(rect: const Rect.fromLTWH(0, -60, 500, 1060)));
   });
 }
